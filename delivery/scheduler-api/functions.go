@@ -67,6 +67,7 @@ func taskFunctionHarness(ctx context.Context, client StateMachineClient, fn Exec
 		if taskExec.ParentId != nil {
 			log = log.With(slog.String("task_parent_id", *taskExec.ParentId))
 		}
+		log.Info("worker: preparing task execution", slog.String("status", string(taskExec.Status)))
 
 		runAt := time.Now().In(taskExec.UserTime.Location())
 		taskExec.Status = entity.ExecutionStatusInProgress
@@ -77,11 +78,16 @@ func taskFunctionHarness(ctx context.Context, client StateMachineClient, fn Exec
 		// update before
 		_, err := client.Propose(ctx, statemachine.UpdateTaskExecution(taskExec.TaskExecution))
 		if err != nil {
-			log.Error("executor: failed to update task execution", slog.String("err", err.Error()))
+			log.Error("worker: failed to update task execution", slog.String("err", err.Error()))
 			return
 		}
 
 		// TODO: limit mutation (later..)
+
+		log.Info("worker: task started", slog.String("status", string(taskExec.Status)))
+		defer func() {
+			log.Info("worker: task finished", slog.String("status", string(taskExec.Status)))
+		}()
 
 		// task context
 		tctx := taskExec.ctx
@@ -102,6 +108,17 @@ func taskFunctionHarness(ctx context.Context, client StateMachineClient, fn Exec
 		// we don't use select statement here because fn should be responsible in managing handling the cancellation event
 		tErr := tctx.Err()
 		if tErr != nil {
+			// local status update
+			taskExec.Status = entity.ExecutionStatusCancelled
+
+			causeErr := context.Cause(tctx)
+			if causeErr != nil {
+				str := causeErr.Error()
+				taskExec.CancelReason = &str
+			}
+
+			log.Info("worker: "+causeErr.Error(), slog.String("status", string(taskExec.Status)))
+
 			return
 		}
 
@@ -114,7 +131,7 @@ func taskFunctionHarness(ctx context.Context, client StateMachineClient, fn Exec
 		_, err = client.Propose(ctx, statemachine.UpdateTaskExecution(taskExec.TaskExecution))
 		if err != nil {
 			// failed to inform cluster back. Leader's timeout mechanism will kick in.
-			log.Error("executor: failed to update task execution", slog.String("err", err.Error()))
+			log.Error("worker: failed to update task execution", slog.String("err", err.Error()))
 			return
 		}
 	}

@@ -1,6 +1,7 @@
 package schedulerapi
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -488,6 +489,10 @@ func (q *httpAPI) tailLogFiltered(
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
 	reader := queueState.logBuf.BlockingReader()
 
 	// just tail the latest log
@@ -499,104 +504,71 @@ func (q *httpAPI) tailLogFiltered(
 			reader.Close()
 		})
 	}
-	defer closeReader()
-
-	// Close the reader when the HTTP client disconnects.
-	stop := make(chan struct{})
-	defer close(stop)
 
 	go func() {
+		defer closeReader()
+
 		select {
-		case <-appCtx.Done():
-			closeReader()
 		case <-r.Context().Done():
-			closeReader()
-		case <-stop:
+			return
+		case <-appCtx.Done():
+			return
 		}
 	}()
 
-	// simdjson NDJSON parser.
-	reuse := make(chan *simdjson.ParsedJson, 10)
-	stream := make(chan simdjson.Stream, 1)
+	scanner := bufio.NewScanner(reader)
+	buf := make([]byte, 4*1024)
+	scanner.Buffer(buf, 64*1024)
 
-	go simdjson.ParseNDStream(reader, stream, reuse)
+	// Reuse a single ParsedJson, Element, Object, and Elements across all lines
+	var (
+		pj   *simdjson.ParsedJson
+		elem *simdjson.Element
+		// obj   simdjson.Object
+		// elems simdjson.Elements
+		err error
+	)
 
-	connected := true
+	for scanner.Scan() {
+		err = scanner.Err()
+		if err != nil {
+			break
+		}
 
-	for got := range stream {
-		if got.Error != nil {
-			if errors.Is(got.Error, io.EOF) {
-				break
-			}
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue // Skip blank lines
+		}
 
-			// Expected when the HTTP client disconnects.
-			if r.Context().Err() != nil {
-				break
-			}
-
-			if appCtx.Err() != nil {
-				break
-			}
-
-			if errors.Is(got.Error, io.ErrClosedPipe) {
-				break
-			}
-
-			log.Printf("log parser error: %v", got.Error)
+		// Parse just this single line, reusing the internal tape memory in 'pj'
+		pj, err = simdjson.Parse(line, pj)
+		if err != nil {
+			log.Printf("parse err: %v", err)
 			continue
 		}
 
-		if got.Value == nil {
+		// Get the root iterator for this single JSON document
+		iter := pj.Iter()
+
+		elem, err = iter.FindElement(elem, "task_id")
+		if err != nil {
+			log.Printf("find element err: %v", err)
 			continue
 		}
 
-		matched := taskID == ""
-
-		// Filter by task_id if requested.
-		if taskID != "" {
-			var elem *simdjson.Element
-
-			err := got.Value.ForEach(func(i simdjson.Iter) error {
-				var err error
-
-				elem, err = i.FindElement(elem, "task_id")
-				if err != nil {
-					return nil
-				}
-
-				bts, err := elem.Iter.StringBytes()
-				if err != nil {
-					return nil
-				}
-
-				matched = string(bts) == taskID
-				return nil
-			})
-
-			if err != nil {
-				log.Printf("log filter error: %v", err)
-			}
+		bts, err := elem.Iter.StringBytes()
+		if err != nil {
+			log.Printf("stringbytes err: %v", err)
+			continue
 		}
 
-		// Write original JSON bytes without re-serialization.
-		if connected && matched {
-			if _, err := w.Write(got.Value.Message); err != nil {
-				connected = false
-				closeReader()
-			} else {
-				// ParseNDStream trims trailing whitespace from Message.
-				// Restore the NDJSON delimiter.
-				if _, err := w.Write([]byte{'\n'}); err != nil {
-					connected = false
-					closeReader()
-				} else {
-					flusher.Flush()
-				}
-			}
+		if string(bts) != taskID {
+			continue
 		}
 
-		// Return ParsedJson to the parser for reuse.
-		reuse <- got.Value
+		w.Write(line)
+		w.Write([]byte{'\n'})
+		flusher.Flush()
 	}
 }
 
@@ -637,7 +609,6 @@ func (q *httpAPI) tailLogAll(
 
 	reader := queueState.logBuf.BlockingReader()
 	reader.Reset()
-	defer reader.Close()
 
 	var closeOnce sync.Once
 	closeReader := func() {
@@ -646,48 +617,36 @@ func (q *httpAPI) tailLogAll(
 		})
 	}
 
-	stop := make(chan struct{})
-	defer close(stop)
-
 	go func() {
+		defer closeReader()
+
 		select {
-		case <-appCtx.Done():
-			closeReader()
 		case <-r.Context().Done():
-			closeReader()
-		case <-stop:
+			return
+		case <-appCtx.Done():
+			return
 		}
 	}()
 
-	buf := make([]byte, 32*1024)
+	scanner := bufio.NewScanner(reader)
+	buf := make([]byte, 4*1024)
+	scanner.Buffer(buf, 64*1024)
 
-	for {
-		n, err := reader.Read(buf)
+	var err error
 
-		if n > 0 {
-			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
-				closeReader()
-				return
-			}
-
-			flusher.Flush()
-		}
-
+	for scanner.Scan() {
+		err = scanner.Err()
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return
-			}
-
-			if r.Context().Err() != nil || appCtx.Err() != nil {
-				return
-			}
-
-			if errors.Is(err, io.ErrClosedPipe) {
-				return
-			}
-
-			log.Printf("log reader error: %v", err)
-			return
+			break
 		}
+
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue // Skip blank lines
+		}
+
+		w.Write(line)
+		w.Write([]byte{'\n'})
+		flusher.Flush()
 	}
 }
