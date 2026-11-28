@@ -11,7 +11,7 @@ type Event string
 type EventRecurringTaskCreated *entity.RecurringTask
 type EventRecurringTaskUpdated *entity.RecurringTask
 type EventRecurringTaskGenerated *entity.RecurringTask
-type EventWorkerRequestedWork *entity.Worker
+type EventWorkerAvailable *entity.Worker
 
 type EventTaskExecutionCreated *entity.TaskExecution
 

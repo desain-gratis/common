@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/url"
 	"sync"
 	"time"
 
@@ -41,6 +42,8 @@ type workerStatus struct {
 	uid        uint64
 	notHealthy bool
 	lastSeen   time.Time
+
+	data *entity.Worker
 }
 
 // utility to retrieve task from task-ish alias
@@ -142,6 +145,12 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64) {
 					continue
 				}
 				ls.assignPendingTask(ctx, ls.preferredWorker, taskExec, t)
+			case statemachine.EventWorkerAvailable:
+				err := ls.periodicCheck(ctx, t)
+				if err != nil {
+					log.Printf("leader: error during periodic check: %v", err)
+				}
+
 			default:
 				// log.Printf("Unknown job evt")
 			}
@@ -167,8 +176,27 @@ func (ls *leader) triggerGenerate(ctx context.Context, task *entity.RecurringTas
 func (ls *leader) periodicCheck(ctx context.Context, t0 time.Time) error {
 	healthyCount := 0
 
+	// todo: use cache
+	workers, err := ls.workerStoreRO.Get(ctx, ls.namespace, nil, "")
+	if err != nil {
+		return err
+	}
+
+	workersMap := make(map[uint64]*entity.Worker)
+	for _, w := range workers {
+		workersMap[w.IdInt] = w
+	}
+
 	// only available in leader
 	for nodeID, progress := range ls.raftNode.Status().Progress {
+		// workersMap
+		w, ok := workersMap[nodeID]
+		if !ok {
+			// not yet telling the raft of their availability
+			// we consider not exist
+			continue
+		}
+
 		if _, ok := ls.workers[nodeID]; !ok {
 			ls.workers[nodeID] = &workerStatus{}
 		}
@@ -182,6 +210,8 @@ func (ls *leader) periodicCheck(ctx context.Context, t0 time.Time) error {
 		} else {
 			ls.workers[nodeID].notHealthy = true
 		}
+
+		ls.workers[nodeID].data = w
 	}
 
 	if healthyCount == 0 {
@@ -324,11 +354,32 @@ func (ls *leader) assignPendingTask(ctx context.Context, anyHealthyUID uint64, t
 		taskExec.AssignmentState = &entity.AssignmentState{}
 	}
 
+	w := ls.workers[anyHealthyUID].data
+	if w == nil {
+		// should not happened
+		return
+	}
+
 	taskExec.AssignmentState.AssignedTo = anyHealthyUID
 	taskExec.AssignmentState.AssignedBy = ls.client.ID()
 	taskExec.AssignmentState.AssignmentTime = t.In(taskExec.UserTime.Location())
 	taskExec.AssignmentState.AssignmentCount++
 	taskExec.AssignmentStatus = entity.AssignmentStatusAssigned
+
+	// embed worker data
+	func() {
+		lu, err := url.Parse(w.LogUrl)
+		if err != nil {
+			return
+		}
+
+		q := lu.Query()
+		q.Set("queue_id", taskExec.QueueID)
+		q.Set("task_id", taskExec.Id)
+		lu.RawQuery = q.Encode()
+
+		taskExec.LogURL = lu.String()
+	}()
 
 	result, err := ls.client.Propose(ctx, statemachine.UpdateTaskExecution(taskExec))
 	if err != nil {

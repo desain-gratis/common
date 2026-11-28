@@ -222,7 +222,11 @@ func (w *worker) checkCancellation(_ context.Context, taskExec *entity.TaskExecu
 	if taskExec.Status == entity.ExecutionStatusCancelled {
 		switch prev.Status {
 		case entity.ExecutionStatusInProgress, entity.ExecutionStatusPending:
-			prev.Cancel(ErrTaskExecutionCancelled)
+			if taskExec.CancelReason != nil {
+				prev.Cancel(fmt.Errorf("%w: %v", ErrTaskExecutionCancelled, *taskExec.CancelReason))
+			} else {
+				prev.Cancel(ErrTaskExecutionCancelled)
+			}
 		}
 		return
 	}

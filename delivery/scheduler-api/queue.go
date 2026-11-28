@@ -101,11 +101,13 @@ func (q *queueManager) AddFunction(ctx context.Context, id string, ngoroutine in
 		q.logProducer(lok)
 	}
 
+	// File writer of the ring buffer
 	go func() {
 		defer reada.Close()
 		defer llogger.Close()
 
 		for {
+			// TODO: not use Copy / split to check context done
 			_, err := io.Copy(llogger, reada)
 			if err != nil {
 				if errors.Is(err, io.EOF) {

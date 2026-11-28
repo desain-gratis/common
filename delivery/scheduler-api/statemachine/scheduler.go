@@ -188,7 +188,7 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 
 		// broadcast to all worker that this node needs work
 		// leader will then process this to allocate task
-		m.topic.Broadcast(ctx, EventWorkerRequestedWork(result))
+		m.topic.Broadcast(ctx, EventWorkerAvailable(result))
 		return "SUCCESS", nil
 
 	default:
