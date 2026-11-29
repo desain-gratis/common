@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"log/slog"
 	"sync"
 
@@ -119,7 +120,7 @@ func (q *queueManager) WithLogProducer(logProducer func(logger *slog.Logger)) *q
 	return q
 }
 
-func (q *queueManager) Start(ctx context.Context, client *statemachine.Client) error {
+func (q *queueManager) start(ctx context.Context, client *statemachine.Client) error {
 	func() {
 		q.queueByIDLock.Lock()
 		defer q.queueByIDLock.Unlock()
@@ -141,6 +142,22 @@ func (q *queueManager) Start(ctx context.Context, client *statemachine.Client) e
 			}
 		}
 	}()
+
+	return nil
+}
+
+func (q *queueManager) close(ctx context.Context) error {
+	log.Println("closing all daqueue")
+	func() {
+		q.queueByIDLock.Lock()
+		defer q.queueByIDLock.Unlock()
+		for _, i := range q.queueByID {
+			close(i.queue)
+		}
+	}()
+
+	log.Println("wait finish daqueue")
+	q.wg.Wait()
 
 	return nil
 }

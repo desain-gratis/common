@@ -166,7 +166,7 @@ func (w *replicatedScheduler) Start(ctx context.Context, raftwrapper *runneretcd
 	log.Println("start the worker")
 
 	// todo: maybe in one go with above update availability, we also subscribe
-	err = w.worker.Start(ctx, client)
+	err = w.worker.start(ctx, client)
 	if err != nil {
 		return err
 	}
@@ -251,7 +251,7 @@ func (w *replicatedScheduler) OnBecomingRaftLeader(ctx context.Context, term uin
 func (w *replicatedScheduler) Shutdown(ctx context.Context) error {
 	// close the worker: stop listenning for any new update
 	log.Println("closing worker")
-	w.worker.Close(ctx)
+	w.worker.close(ctx)
 
 	log.Println("closing raft")
 	if err := w.raftwrapper.Shutdown(ctx); err != nil {

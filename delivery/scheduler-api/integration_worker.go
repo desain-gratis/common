@@ -116,7 +116,7 @@ func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time) {
 }
 
 // Start the worker)
-func (w *worker) Start(ctx context.Context, client *statemachine.Client) error {
+func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 	w.id = client.ID()
 	subscriber, err := client.Subscribe(ctx)
 	if err != nil {
@@ -125,7 +125,7 @@ func (w *worker) Start(ctx context.Context, client *statemachine.Client) error {
 
 	subscriber.Start()
 
-	w.queue.Start(ctx, client) // todo: refactormaxxing
+	w.queue.start(ctx, client) // todo: refactormaxxing
 	w.loadPendingTask(ctx, time.Now())
 
 	poll := time.NewTicker(30 * time.Second)
@@ -243,26 +243,20 @@ func (w *worker) checkCancellation(_ context.Context, taskExec *entity.TaskExecu
 // loadTaskExec "materialize" task execution into an in-memory data structure, ready to be executed
 // it also initialize context used for the execution
 func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecution, _ string) {
-	log.Printf("1: %v", taskExec.QueueID)
 	// if it's not pending
 	if taskExec.Status != entity.ExecutionStatusPending {
 		return
 	}
 
-	log.Printf("2: %v", taskExec.QueueID)
-
 	// if it's not assigned
 	if taskExec.AssignmentState == nil {
 		return
 	}
-	log.Printf("3: %v", taskExec.QueueID)
 
 	// if it's not our task
 	if taskExec.AssignmentState.AssignedTo != w.id {
 		return
 	}
-
-	log.Printf("4: %v", taskExec.QueueID)
 
 	if taskExec.ScheduledRunAt.After(time.Now().Add(materializeExecutionPeriod)) {
 		// to soon to load
@@ -271,15 +265,12 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 		return
 	}
 
-	log.Printf("5: %v", taskExec.QueueID)
-
 	// if the queue no longer found
 	var q chan *TaskExecutionRuntime
 	var queueFound bool
 
 	func() {
 		if w.queue == nil {
-			log.Println("QUEUE NYA NENGENDI")
 			return
 		}
 
@@ -287,7 +278,6 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 		defer w.queue.queueByIDLock.Unlock()
 		qs, ok := w.queue.queueByID[taskExec.QueueID]
 		if !ok {
-			log.Printf("LOH GAQ NEMUE: %v | %v", taskExec.QueueID, w.queue.queueByID)
 			return
 		}
 
@@ -297,10 +287,8 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 	if !queueFound {
 		// todo: queue validation should happens at creation
 		// and additional handling..
-		log.Printf("kenapa bye bye ")
 		return
 	}
-	log.Printf("6: %v", taskExec.QueueID)
 
 	var isLoadedAlready bool
 	func() {
@@ -310,18 +298,14 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 	}()
 	if isLoadedAlready {
 		// we already hold the task in memory
-		log.Printf("LOH ALREADY?: %v", taskExec.QueueID)
 		return
 	}
 
-	log.Printf("WO%v", taskExec.QueueID)
 	select {
 	case <-w.drain:
 		// draining the worker of any new task
-		log.Printf("LOH DRAIN: %v", taskExec.QueueID)
 		return
 	default:
-		log.Printf("HEHE BISAH: %v", taskExec.QueueID)
 	}
 
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -385,7 +369,6 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 				select {
 				case <-w.drain:
 					// draining the worker of any new task
-					log.Printf("LOH DRAIN 2: %v", taskExec.QueueID)
 					return
 				default:
 				}
@@ -403,7 +386,7 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 var ErrWorkerClosed = errors.New("worker closed")
 
 // TODO: refactor maxxing
-func (w *worker) Close(ctx context.Context) error {
+func (w *worker) close(ctx context.Context) error {
 	// signal to stop loading / taking new task to execute in worker
 	// the source raft may still be active
 	log.Println("drain")
@@ -426,17 +409,7 @@ func (w *worker) Close(ctx context.Context) error {
 	// each executor should respect the cancelation signal and handle accordingly
 	// source raft may still be active, so we can do some clean up like report shutdown, etc. (for later)
 
-	log.Println("closing all daqueue")
-	func() {
-		w.queue.queueByIDLock.Lock()
-		defer w.queue.queueByIDLock.Unlock()
-		for _, i := range w.queue.queueByID {
-			close(i.queue)
-		}
-	}()
-
-	log.Println("wait finish daqueue")
-	w.queue.wg.Wait()
+	w.queue.close(ctx)
 
 	log.Println("worker: CLOSED PROPERLY")
 
