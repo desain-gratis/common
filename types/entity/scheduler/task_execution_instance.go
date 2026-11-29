@@ -43,6 +43,9 @@ type ExecutionState struct {
 	ActualRunAt *time.Time `json:"actual_run_at"`
 	CompletedAt *time.Time `json:"completed_at"`
 	Output      any        `json:"output,omitempty"`
+	Error       any        `json:"error,omitempty"`
+	AllowRetry  bool       `json:"allow_retry,omitempty"`
+	CountRetry  int        `json:"count_retry,omitempty"`
 }
 
 type TaskExecutionMode string

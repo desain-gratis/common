@@ -14,9 +14,15 @@ import (
 )
 
 var (
-	// top-down error
+	// top-down error user cancel a task (via raft)
 	ErrTaskExecutionCancelled  = errors.New("task execution cancelled")
 	ErrTaskExecutionReAssigned = errors.New("task execution reassigned")
+
+	// scheduler API's Shutdown() method is called (eg. server receive sigint)
+	ErrWorkerInterrupted = errors.New("worker interrupted")
+
+	// to signal the state-machine that this failure is retryable
+	ErrRetryable = errors.New("retryable")
 )
 
 const (
@@ -77,15 +83,21 @@ func newWorker(
 	}
 }
 
-func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time) {
+func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time, init bool) {
 	// TODO: refactor
 	// only load task that will be executed in the next 3 hour
 	before := t0.Add(materializeExecutionPeriod)
 	assigned := entity.AssignmentStatusAssigned
 
+	statusFilter := []entity.ExecutionStatus{entity.ExecutionStatusPending}
+
+	if init {
+		statusFilter = append(statusFilter, entity.ExecutionStatusInProgress, entity.ExecutionStatusInterrupted)
+	}
+
 	filter := statemachine.TaskExecutionFilter{
 		Before:           &before,
-		ExecutionStatus:  []entity.ExecutionStatus{entity.ExecutionStatusPending, entity.ExecutionStatusInProgress},
+		ExecutionStatus:  statusFilter,
 		AssignmentStatus: &assigned,
 		AssignedNode:     []uint64{w.id},
 	}
@@ -99,8 +111,17 @@ func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time) {
 				continue
 			}
 
+			// change all as pending
+			if init {
+				if task.Status == entity.ExecutionStatusInProgress || task.Status == entity.ExecutionStatusInterrupted {
+					task.Status = entity.ExecutionStatusPending
+					task.ExecutionMode = entity.TaskExecutionModeImmediate
+					task.ExecutionState.CountRetry++
+				}
+			}
+
 			// Process task.
-			w.loadTaskExec(ctx, task, "backfill")
+			w.loadTaskExec(ctx, task)
 
 		case err, ok := <-errCh:
 			if !ok {
@@ -126,7 +147,7 @@ func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 	subscriber.Start()
 
 	w.queue.start(ctx, client) // todo: refactormaxxing
-	w.loadPendingTask(ctx, time.Now())
+	w.loadPendingTask(ctx, time.Now(), true)
 
 	poll := time.NewTicker(30 * time.Second)
 	go func() {
@@ -136,13 +157,13 @@ func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 			select {
 			case <-ctx.Done():
 			case t := <-poll.C:
-				w.loadPendingTask(ctx, t)
+				w.loadPendingTask(ctx, t, false)
 
 			case msg := <-subscriber.Listen():
 				switch evt := msg.(type) {
 				case statemachine.EventTaskExecutionUpdated:
 					w.checkCancellation(ctx, evt)
-					w.loadTaskExec(ctx, evt, "live")
+					w.loadTaskExec(ctx, evt)
 				}
 			}
 		}
@@ -242,7 +263,7 @@ func (w *worker) checkCancellation(_ context.Context, taskExec *entity.TaskExecu
 
 // loadTaskExec "materialize" task execution into an in-memory data structure, ready to be executed
 // it also initialize context used for the execution
-func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecution, _ string) {
+func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecution) {
 	// if it's not pending
 	if taskExec.Status != entity.ExecutionStatusPending {
 		return
@@ -383,23 +404,21 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 	}
 }
 
-var ErrWorkerClosed = errors.New("worker closed")
-
 // TODO: refactor maxxing
 func (w *worker) close(ctx context.Context) error {
 	// signal to stop loading / taking new task to execute in worker
 	// the source raft may still be active
-	log.Println("drain")
+	log.Println("worker: drain")
 	close(w.drain)
 
 	// signal all of the loaded task that we're closing
-	log.Println("cancelling all the tasks")
+	log.Println("worker: cancelling all the tasks")
 	func() {
 		w.scheduledLock.Lock()
 		defer w.scheduledLock.Unlock()
 
 		for _, w := range w.scheduled {
-			w.cancel(ErrWorkerClosed)
+			w.cancel(fmt.Errorf("task execution interrupted (%w)", ErrWorkerInterrupted))
 		}
 
 		// todo: delete

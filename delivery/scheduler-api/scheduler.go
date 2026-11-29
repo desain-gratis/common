@@ -44,6 +44,10 @@ type replicatedScheduler struct {
 	// Worker handles node specific job
 	worker *worker
 
+	// todo: maybe put in worker
+	ctx    context.Context // base context
+	cancel context.CancelCauseFunc
+
 	config *Config
 
 	// raft handler
@@ -133,7 +137,7 @@ func NewReplicatedScheduler(ctx context.Context, namespace string, conn *sql.DB,
 	}, nil
 }
 
-func (w *replicatedScheduler) Start(ctx context.Context, raftwrapper *runneretcd.RaftWrapper, queue *queueManager) error {
+func (w *replicatedScheduler) Start(raftwrapper *runneretcd.RaftWrapper, queue *queueManager) error {
 	log.Println("start the raft")
 	// Start the raft engine
 	err := raftwrapper.Start(w.OnBecomingRaftLeader)
@@ -147,6 +151,10 @@ func (w *replicatedScheduler) Start(ctx context.Context, raftwrapper *runneretcd
 	w.raftwrapper = raftwrapper
 	w.client = client
 	w.worker.queue = queue
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	w.ctx = ctx
+	w.cancel = cancel
 
 	// Load all local task in to memory and start the worker goroutine
 
@@ -185,7 +193,7 @@ func (w *replicatedScheduler) Start(ctx context.Context, raftwrapper *runneretcd
 // HttpHandler pre-made HTTPHandler to interact with the scheduler
 func (w *replicatedScheduler) HttpHandler(raftWrapper *runneretcd.RaftWrapper) *httpAPI {
 	client := statemachine.NewClient(raftWrapper)
-	return &httpAPI{raftClient: client, tes: w.taskExecutionUsecase, worker: w.worker}
+	return &httpAPI{raftClient: client, tes: w.taskExecutionUsecase, worker: w.worker, ctx: w.ctx}
 }
 
 // todo: provide good default
@@ -250,10 +258,14 @@ func (w *replicatedScheduler) OnBecomingRaftLeader(ctx context.Context, term uin
 // Shutdown: include raft shutdown, so no need to call the raft shutdown
 func (w *replicatedScheduler) Shutdown(ctx context.Context) error {
 	// close the worker: stop listenning for any new update
-	log.Println("closing worker")
+	log.Println("scheduler: closing worker")
 	w.worker.close(ctx)
 
-	log.Println("closing raft")
+	// todo:
+	log.Println("scheduler: closing tail log server")
+	w.cancel(ErrWorkerInterrupted)
+
+	log.Println("scheduler: closing raft")
 	if err := w.raftwrapper.Shutdown(ctx); err != nil {
 		return err
 	}

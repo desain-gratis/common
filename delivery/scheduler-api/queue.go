@@ -3,6 +3,7 @@ package schedulerapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"log/slog"
@@ -152,12 +153,24 @@ func (q *queueManager) close(ctx context.Context) error {
 		q.queueByIDLock.Lock()
 		defer q.queueByIDLock.Unlock()
 		for _, i := range q.queueByID {
+			i.log.Info(fmt.Sprintf("worker: draining queue=%v", i.id))
 			close(i.queue)
 		}
 	}()
 
 	log.Println("wait finish daqueue")
 	q.wg.Wait()
+	log.Println("daqueue finish")
+
+	// close the log file
+	// func() {
+	// 	q.queueByIDLock.Lock()
+	// 	defer q.queueByIDLock.Unlock()
+	// 	for id, i := range q.queueByID {
+	// 		i.log.Info(fmt.Sprintf("worker: queue=%v drained", id))
+	// 		i.logBuf.Close()
+	// 	}
+	// }()
 
 	return nil
 }

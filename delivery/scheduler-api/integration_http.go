@@ -27,6 +27,7 @@ type httpAPI struct {
 	*worker
 	raftClient StateMachineClient
 	tes        statemachine.TaskExecutionUsecase
+	ctx        context.Context
 }
 
 func (h *httpAPI) Hello(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
@@ -439,15 +440,13 @@ func parseAggregationInput(
 	return filter, timezone, indexes, nil
 }
 
-func (q *httpAPI) TailLog(appCtx context.Context) httprouter.Handle {
-	return func(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
-		if r.URL.Query().Get("task_id") == "" {
-			q.tailLogAll(appCtx, w, r, p)
-			return
-		}
-
-		q.tailLogFiltered(appCtx, w, r, p)
+func (q *httpAPI) TailLog(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
+	if r.URL.Query().Get("task_id") == "" {
+		q.tailLogAll(q.ctx, w, r, p)
+		return
 	}
+
+	q.tailLogFiltered(q.ctx, w, r, p)
 }
 
 func (q *httpAPI) tailLogFiltered(
@@ -552,7 +551,7 @@ func (q *httpAPI) tailLogFiltered(
 
 		elem, err = iter.FindElement(elem, "task_id")
 		if err != nil {
-			log.Printf("find element err: %v", err)
+			// log.Printf("find element err: %v", err)
 			continue
 		}
 

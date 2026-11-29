@@ -2,6 +2,7 @@ package schedulerapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -69,11 +70,15 @@ func taskFunctionHarness(ctx context.Context, fn Executor, log *slog.Logger, cli
 		}
 		log.Info("worker: preparing task execution", slog.String("status", string(taskExec.Status)))
 
+		fromStatus := taskExec.Status
+
 		runAt := time.Now().In(taskExec.UserTime.Location())
 		taskExec.Status = entity.ExecutionStatusInProgress
 		taskExec.ExecutionState = &entity.ExecutionState{
 			ActualRunAt: &runAt,
 		}
+
+		log.Info(fmt.Sprintf("worker: updating task execution, from %v to %v", fromStatus, entity.ExecutionStatusInProgress))
 
 		// update before
 		_, err := client.Propose(ctx, statemachine.UpdateTaskExecution(taskExec.TaskExecution))
@@ -81,59 +86,61 @@ func taskFunctionHarness(ctx context.Context, fn Executor, log *slog.Logger, cli
 			log.Error("worker: failed to update task execution", slog.String("err", err.Error()))
 			return
 		}
+		log.Info("worker: finished updating task execution")
 
 		// TODO: limit mutation (later..)
 
-		log.Info("worker: task started", slog.String("status", string(taskExec.Status)))
-		defer func() {
-			log.Info("worker: task finished", slog.String("status", string(taskExec.Status)))
-		}()
+		log.Info("worker: task execution started")
 
 		// task context
 		tctx := taskExec.ctx
 		tctx = WithTaskExecution(tctx, taskExec)
 		tctx = WithLogger(tctx, log)
 		out, err := fn(tctx, taskExec.Input)
-		if err != nil {
-			taskExec.Status = entity.ExecutionStatusFailed
-		} else {
-			switch taskExec.Status {
-			case entity.ExecutionStatusCancelled, entity.ExecutionStatusInterrupted:
-			default:
-				taskExec.Status = entity.ExecutionStatusSucceed
+
+		// in case of task exec cancellation, we allow function to gracefully close,
+		// but will NOT report anything back to the state machine (because it's a top down process)
+		if tctx.Err() != nil {
+			cause := context.Cause(tctx)
+			if errors.Is(cause, ErrTaskExecutionCancelled) {
+				log.Info("worker: " + cause.Error())
+				return
 			}
 		}
 
-		// in case of top-down error (from raft), worker does not need to send anything back.
-		// we don't use select statement here because fn should be responsible in managing handling the cancellation event
-		tErr := tctx.Err()
-		if tErr != nil {
-			// local status update
-			taskExec.Status = entity.ExecutionStatusCancelled
+		if err != nil {
+			taskExec.Status = entity.ExecutionStatusFailed
 
-			causeErr := context.Cause(tctx)
-			if causeErr != nil {
-				str := causeErr.Error()
-				taskExec.CancelReason = &str
+			// now we use err (instead of tctx.Err()), to allow to fit in user's fn graceful response
+			if errors.Is(err, ErrWorkerInterrupted) {
+				taskExec.Status = entity.ExecutionStatusInterrupted
+				taskExec.ExecutionState.AllowRetry = true
 			}
 
-			log.Info("worker: "+causeErr.Error(), slog.String("status", string(taskExec.Status)))
-
-			return
+			if errors.Is(err, ErrRetryable) {
+				taskExec.ExecutionState.AllowRetry = true
+			}
+		} else {
+			taskExec.Status = entity.ExecutionStatusSucceed
 		}
 
 		tComplete := time.Now().In(taskExec.UserTime.Location())
 		taskExec.ExecutionState.CompletedAt = &tComplete
 		taskExec.ExecutionState.Output = out
 
+		log.Info("worker: task execution finished")
+
+		// best-effort
+		// failure case should be handled in worker's task execution status polling
 		// update after
 		// TODO: maybe make outside the raft.
+		log.Info(fmt.Sprintf("worker: updating task execution, from %v to %v", entity.ExecutionStatusInProgress, taskExec.Status))
 		_, err = client.Propose(ctx, statemachine.UpdateTaskExecution(taskExec.TaskExecution))
 		if err != nil {
 			// failed to inform cluster back. Leader's timeout mechanism will kick in.
 			log.Error("worker: failed to update task execution", slog.String("err", err.Error()))
 			return
 		}
+		log.Info("worker: finished updating task execution")
 	}
-
 }
