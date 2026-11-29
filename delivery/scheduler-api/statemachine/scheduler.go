@@ -35,8 +35,6 @@ type RaftStorage struct {
 	workerStorageUsecase mycontent.Usecase[*entity.Worker]
 	scheduledTaskUsecase mycontent.Usecase[*entity.RecurringTask]
 
-	executor chan<- *entity.TaskExecution
-
 	// experiment use chDB
 	taskExecutionUsecaseV2 TaskExecutionUsecase
 }
@@ -56,14 +54,12 @@ func NewRaftApp(
 	workerStorageUsecase mycontent.Usecase[*entity.Worker],
 	recurringTaskStorage mycontent.Usecase[*entity.RecurringTask],
 	teStorageV2 TaskExecutionUsecase,
-	executor chan<- *entity.TaskExecution,
 ) *RaftStorage {
 	return &RaftStorage{
 		namespace:              namespace,
 		topic:                  topic,
 		workerStorageUsecase:   workerStorageUsecase,
 		scheduledTaskUsecase:   recurringTaskStorage,
-		executor:               executor,
 		taskExecutionUsecaseV2: teStorageV2,
 	}
 }
@@ -148,7 +144,7 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 			return nil, err
 		}
 
-		m.executor <- result
+		m.topic.Broadcast(ctx, EventTaskExecutionUpdated(result))
 
 		return result, nil
 

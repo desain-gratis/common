@@ -3,6 +3,7 @@ package schedulerapi
 import (
 	"context"
 	"database/sql"
+	"log"
 	"strconv"
 	"sync"
 	"time"
@@ -41,9 +42,13 @@ type replicatedScheduler struct {
 	StateMachineEvent notifier.Topic
 
 	// Worker handles node specific job
-	Worker *worker
+	worker *worker
 
 	config *Config
+
+	// raft handler
+	raftwrapper *runneretcd.RaftWrapper
+	client      *statemachine.Client
 }
 
 type Config struct {
@@ -95,14 +100,11 @@ func NewReplicatedScheduler(ctx context.Context, namespace string, conn *sql.DB,
 		return nil, err
 	}
 
-	executorCh := make(chan *entity.TaskExecution)
-
 	worker := newWorker(
 		namespace,
 		workerStorageUsecase,
 		recurringTaskStorageUsecase,
 		taskExecStorage,
-		executorCh,
 	)
 
 	topic := notifier_impl.NewStandardTopic()
@@ -115,13 +117,12 @@ func NewReplicatedScheduler(ctx context.Context, namespace string, conn *sql.DB,
 		workerStorageUsecase,
 		recurringTaskStorageUsecase,
 		taskExecStorage,
-		executorCh,
 	)
 
 	// todo: make storage read only for user
 	return &replicatedScheduler{
 		namespace:            namespace,
-		Worker:               worker,
+		worker:               worker,
 		WorkerUsecase:        workerStorageUsecase,
 		RecurringTaskUsecase: recurringTaskStorageUsecase,
 		TaskExecutionUsecase: taskExecStorage.DGCompat(),
@@ -132,25 +133,29 @@ func NewReplicatedScheduler(ctx context.Context, namespace string, conn *sql.DB,
 	}, nil
 }
 
-func (w *replicatedScheduler) StartWorker(ctx context.Context, raftWrapper *runneretcd.RaftWrapper) error {
+func (w *replicatedScheduler) Start(ctx context.Context, raftwrapper *runneretcd.RaftWrapper, queue *queueManager) error {
+	log.Println("start the raft")
+	// Start the raft engine
+	err := raftwrapper.Start(w.OnBecomingRaftLeader)
+	if err != nil {
+		log.Printf("err running replicated scheduler: %v", err)
+	}
+
+	// Get the client to communicate with the state machine
+	client := statemachine.NewClient(raftwrapper)
+
+	w.raftwrapper = raftwrapper
+	w.client = client
+	w.worker.queue = queue
+
 	// Load all local task in to memory and start the worker goroutine
 
-	// Can also put the client inside worker; but now it's more clear like this first
-	client := statemachine.NewClient(raftWrapper)
-	err := w.Worker.Start(ctx, client.ID())
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func (w *replicatedScheduler) UpdateAvailability(ctx context.Context, raftWrapper *runneretcd.RaftWrapper) error {
-	client := statemachine.NewClient(raftWrapper)
+	// meta
 	wdata := &entity.Worker{
 		Ns:          w.namespace,
 		Id:          strconv.FormatUint(client.ID(), 10),
 		IdInt:       client.ID(),
-		Queue:       w.Worker.queue.GetAll(),
+		Queue:       w.worker.queue.GetAll(),
 		PublishedAt: time.Now(),
 	}
 	if w.config != nil {
@@ -158,8 +163,18 @@ func (w *replicatedScheduler) UpdateAvailability(ctx context.Context, raftWrappe
 		wdata.Host = w.config.Host
 	}
 
+	log.Println("start the worker")
+
+	// todo: maybe in one go with above update availability, we also subscribe
+	err = w.worker.Start(ctx, client)
+	if err != nil {
+		return err
+	}
+
+	log.Println("update availability")
+
 	// Also tells that this worker is ready to receive task
-	_, err := client.Propose(ctx, statemachine.UpdateAvailability(wdata))
+	_, err = client.Propose(ctx, statemachine.UpdateAvailability(wdata))
 	if err != nil {
 		return err
 	}
@@ -170,22 +185,19 @@ func (w *replicatedScheduler) UpdateAvailability(ctx context.Context, raftWrappe
 // HttpHandler pre-made HTTPHandler to interact with the scheduler
 func (w *replicatedScheduler) HttpHandler(raftWrapper *runneretcd.RaftWrapper) *httpAPI {
 	client := statemachine.NewClient(raftWrapper)
-	return &httpAPI{raftClient: client, tes: w.taskExecutionUsecase, worker: w.Worker}
+	return &httpAPI{raftClient: client, tes: w.taskExecutionUsecase, worker: w.worker}
 }
 
 // todo: provide good default
-func (w *replicatedScheduler) Queue(raftWrapper *runneretcd.RaftWrapper, logDir string) *queueManager {
-	client := statemachine.NewClient(raftWrapper)
-	w.Worker.queue = &queueManager{
-		raftClient:    client,
-		queueByID:     make(map[string]chan *TaskExecutionRuntime),
+func QueueBuilder(logDir string) *queueManager {
+	queue := &queueManager{
+		queueByID:     make(map[string]*queueState),
 		queueByIDLock: &sync.RWMutex{},
 		logDir:        logDir,
-		queueData:     make(map[string]*queueState),
-		queueDataLock: &sync.RWMutex{},
+		wg:            &sync.WaitGroup{},
 	}
 
-	return w.Worker.queue
+	return queue
 }
 
 // Called everytime becoming raft leader
@@ -208,7 +220,7 @@ func (w *replicatedScheduler) OnBecomingRaftLeader(ctx context.Context, term uin
 	}
 
 	ls := leader{
-		worker:     w.Worker,
+		worker:     w.worker,
 		client:     client,
 		timersLock: timersLock,
 		timers:     timers,
@@ -231,6 +243,20 @@ func (w *replicatedScheduler) OnBecomingRaftLeader(ctx context.Context, term uin
 		defer ticker.Stop()
 		ls.Handler(ctx, term, leaderID)
 	}(term, leaderID)
+
+	return nil
+}
+
+// Shutdown: include raft shutdown, so no need to call the raft shutdown
+func (w *replicatedScheduler) Shutdown(ctx context.Context) error {
+	// close the worker: stop listenning for any new update
+	log.Println("closing worker")
+	w.worker.Close(ctx)
+
+	log.Println("closing raft")
+	if err := w.raftwrapper.Shutdown(ctx); err != nil {
+		return err
+	}
 
 	return nil
 }

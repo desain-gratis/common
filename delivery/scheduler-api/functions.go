@@ -57,7 +57,7 @@ func GetLogger(ctx context.Context) *slog.Logger {
 }
 
 // Wrap any "stateless" function with state reporting to raft
-func taskFunctionHarness(ctx context.Context, client StateMachineClient, fn Executor, log *slog.Logger) func(taskExec *TaskExecutionRuntime) {
+func taskFunctionHarness(ctx context.Context, fn Executor, log *slog.Logger, client *statemachine.Client) func(taskExec *TaskExecutionRuntime) {
 	return func(taskExec *TaskExecutionRuntime) {
 		log := log.With(
 			slog.String("task_id", taskExec.Id),

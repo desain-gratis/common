@@ -42,9 +42,11 @@ type worker struct {
 	queue *queueManager
 	// client StateMachineClient
 
-	timeBucket        map[timeQueue][]*TaskExecutionRuntime
-	timeBucketLock    *sync.Mutex
-	assignmentUpdated <-chan *entity.TaskExecution
+	timeBucket     map[timeQueue][]*TaskExecutionRuntime
+	timeBucketLock *sync.Mutex
+
+	// stop loading any new task
+	drain chan struct{}
 }
 type queueTaskPair struct {
 	queueID string
@@ -59,26 +61,21 @@ func newWorker(
 	workerStoreRO *mycontent_base.Handler[*entity.Worker],
 	taskDefinitionStoreRO *mycontent_base.Handler[*entity.RecurringTask],
 	teStorageV2 statemachine.TaskExecutionUsecase,
-	assignmentUpdated <-chan *entity.TaskExecution,
 ) *worker {
 	return &worker{
 		namespace:             namespace,
 		workerStoreRO:         workerStoreRO,
 		taskDefinitionStoreRO: taskDefinitionStoreRO,
 		teStorageV2:           teStorageV2,
-		assignmentUpdated:     assignmentUpdated,
 		scheduled:             make(map[queueTaskPair]*TaskExecutionRuntime),
 		scheduledLock:         &sync.Mutex{},
 		timeBucket:            make(map[timeQueue][]*TaskExecutionRuntime),
 		timeBucketLock:        &sync.Mutex{},
 		queue:                 nil,
 		id:                    0,
+		drain:                 make(chan struct{}),
 	}
 }
-
-// func (w *worker) RegisterQueue(queue map[string]chan *TaskExecutionRuntime) {
-// 	w.queue = queue
-// }
 
 func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time) {
 	// TODO: refactor
@@ -88,7 +85,7 @@ func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time) {
 
 	filter := statemachine.TaskExecutionFilter{
 		Before:           &before,
-		ExecutionStatus:  []entity.ExecutionStatus{entity.ExecutionStatusPending},
+		ExecutionStatus:  []entity.ExecutionStatus{entity.ExecutionStatusPending, entity.ExecutionStatusInProgress},
 		AssignmentStatus: &assigned,
 		AssignedNode:     []uint64{w.id},
 	}
@@ -119,10 +116,17 @@ func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time) {
 }
 
 // Start the worker)
-func (w *worker) Start(ctx context.Context, id uint64) error {
-	w.loadPendingTask(ctx, time.Now())
+func (w *worker) Start(ctx context.Context, client *statemachine.Client) error {
+	w.id = client.ID()
+	subscriber, err := client.Subscribe(ctx)
+	if err != nil {
+		return err
+	}
 
-	w.id = id
+	subscriber.Start()
+
+	w.queue.Start(ctx, client) // todo: refactormaxxing
+	w.loadPendingTask(ctx, time.Now())
 
 	poll := time.NewTicker(30 * time.Second)
 	go func() {
@@ -133,9 +137,13 @@ func (w *worker) Start(ctx context.Context, id uint64) error {
 			case <-ctx.Done():
 			case t := <-poll.C:
 				w.loadPendingTask(ctx, t)
-			case taskExec := <-w.assignmentUpdated:
-				w.checkCancellation(ctx, taskExec)
-				w.loadTaskExec(ctx, taskExec, "live")
+
+			case msg := <-subscriber.Listen():
+				switch evt := msg.(type) {
+				case statemachine.EventTaskExecutionUpdated:
+					w.checkCancellation(ctx, evt)
+					w.loadTaskExec(ctx, evt, "live")
+				}
 			}
 		}
 	}()
@@ -235,20 +243,26 @@ func (w *worker) checkCancellation(_ context.Context, taskExec *entity.TaskExecu
 // loadTaskExec "materialize" task execution into an in-memory data structure, ready to be executed
 // it also initialize context used for the execution
 func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecution, _ string) {
+	log.Printf("1: %v", taskExec.QueueID)
 	// if it's not pending
 	if taskExec.Status != entity.ExecutionStatusPending {
 		return
 	}
 
+	log.Printf("2: %v", taskExec.QueueID)
+
 	// if it's not assigned
 	if taskExec.AssignmentState == nil {
 		return
 	}
+	log.Printf("3: %v", taskExec.QueueID)
 
 	// if it's not our task
 	if taskExec.AssignmentState.AssignedTo != w.id {
 		return
 	}
+
+	log.Printf("4: %v", taskExec.QueueID)
 
 	if taskExec.ScheduledRunAt.After(time.Now().Add(materializeExecutionPeriod)) {
 		// to soon to load
@@ -257,23 +271,36 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 		return
 	}
 
+	log.Printf("5: %v", taskExec.QueueID)
+
 	// if the queue no longer found
 	var q chan *TaskExecutionRuntime
-	var ok bool
+	var queueFound bool
 
 	func() {
 		if w.queue == nil {
+			log.Println("QUEUE NYA NENGENDI")
 			return
 		}
+
 		w.queue.queueByIDLock.Lock()
 		defer w.queue.queueByIDLock.Unlock()
-		q, ok = w.queue.queueByID[taskExec.QueueID]
+		qs, ok := w.queue.queueByID[taskExec.QueueID]
+		if !ok {
+			log.Printf("LOH GAQ NEMUE: %v | %v", taskExec.QueueID, w.queue.queueByID)
+			return
+		}
+
+		q = qs.queue
+		queueFound = ok
 	}()
-	if !ok {
+	if !queueFound {
 		// todo: queue validation should happens at creation
 		// and additional handling..
+		log.Printf("kenapa bye bye ")
 		return
 	}
+	log.Printf("6: %v", taskExec.QueueID)
 
 	var isLoadedAlready bool
 	func() {
@@ -283,7 +310,18 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 	}()
 	if isLoadedAlready {
 		// we already hold the task in memory
+		log.Printf("LOH ALREADY?: %v", taskExec.QueueID)
 		return
+	}
+
+	log.Printf("WO%v", taskExec.QueueID)
+	select {
+	case <-w.drain:
+		// draining the worker of any new task
+		log.Printf("LOH DRAIN: %v", taskExec.QueueID)
+		return
+	default:
+		log.Printf("HEHE BISAH: %v", taskExec.QueueID)
 	}
 
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -344,6 +382,14 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 					taskExecs = w.timeBucket[tq]
 				}()
 
+				select {
+				case <-w.drain:
+					// draining the worker of any new task
+					log.Printf("LOH DRAIN 2: %v", taskExec.QueueID)
+					return
+				default:
+				}
+
 				for _, taskExecRuntime := range taskExecs {
 					q <- taskExecRuntime
 				}
@@ -352,6 +398,49 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 			})
 		}
 	}
+}
+
+var ErrWorkerClosed = errors.New("worker closed")
+
+// TODO: refactor maxxing
+func (w *worker) Close(ctx context.Context) error {
+	// signal to stop loading / taking new task to execute in worker
+	// the source raft may still be active
+	log.Println("drain")
+	close(w.drain)
+
+	// signal all of the loaded task that we're closing
+	log.Println("cancelling all the tasks")
+	func() {
+		w.scheduledLock.Lock()
+		defer w.scheduledLock.Unlock()
+
+		for _, w := range w.scheduled {
+			w.cancel(ErrWorkerClosed)
+		}
+
+		// todo: delete
+	}()
+
+	// now, we wait for executor completion
+	// each executor should respect the cancelation signal and handle accordingly
+	// source raft may still be active, so we can do some clean up like report shutdown, etc. (for later)
+
+	log.Println("closing all daqueue")
+	func() {
+		w.queue.queueByIDLock.Lock()
+		defer w.queue.queueByIDLock.Unlock()
+		for _, i := range w.queue.queueByID {
+			close(i.queue)
+		}
+	}()
+
+	log.Println("wait finish daqueue")
+	w.queue.wg.Wait()
+
+	log.Println("worker: CLOSED PROPERLY")
+
+	return nil
 }
 
 type timeQueue struct {

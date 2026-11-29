@@ -474,10 +474,10 @@ func (q *httpAPI) tailLogFiltered(
 
 	var queueState *queueState
 	func() {
-		q.worker.queue.queueDataLock.RLock()
-		defer q.worker.queue.queueDataLock.RUnlock()
+		q.worker.queue.queueByIDLock.RLock()
+		defer q.worker.queue.queueByIDLock.RUnlock()
 
-		queueState = q.worker.queue.queueData[queueID]
+		queueState = q.worker.queue.queueByID[queueID]
 	}()
 
 	// might miss subtle case / duplcate
@@ -590,10 +590,10 @@ func (q *httpAPI) tailLogAll(
 
 	var queueState *queueState
 	func() {
-		q.worker.queue.queueDataLock.RLock()
-		defer q.worker.queue.queueDataLock.RUnlock()
+		q.worker.queue.queueByIDLock.RLock()
+		defer q.worker.queue.queueByIDLock.RUnlock()
 
-		queueState = q.worker.queue.queueData[queueID]
+		queueState = q.worker.queue.queueByID[queueID]
 	}()
 
 	if queueState == nil {

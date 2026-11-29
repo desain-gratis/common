@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sync"
 
+	"github.com/desain-gratis/common/delivery/scheduler-api/statemachine"
 	entity "github.com/desain-gratis/common/types/entity/scheduler"
 	"github.com/magicaltux/ringbuf"
 	"gopkg.in/natefinch/lumberjack.v2"
@@ -15,28 +16,32 @@ import (
 type QueueLogger func(id string) (string, *slog.Logger)
 
 type queueManager struct {
-	raftClient StateMachineClient
+	raftClient chan StateMachineClient
 
-	queueByID     map[string]chan *TaskExecutionRuntime
+	queueByID     map[string]*queueState
 	queueByIDLock *sync.RWMutex
-
-	queueData     map[string]*queueState
-	queueDataLock *sync.RWMutex
 
 	logDir      string
 	logProducer func(logger *slog.Logger) // or factory
+
+	wg *sync.WaitGroup
 }
 
 type queueState struct {
-	logBuf *ringbuf.Writer
+	logBuf     *ringbuf.Writer
+	queue      chan *TaskExecutionRuntime
+	fn         Executor
+	ngoroutine int
+	id         string
+	log        *slog.Logger
 }
 
 func (q *queueManager) GetAll() map[string]*entity.Queue {
 	queueCp := make(map[string]*entity.Queue)
 	func() {
-		q.queueDataLock.Lock()
-		defer q.queueDataLock.Unlock()
-		for key := range q.queueData {
+		q.queueByIDLock.Lock()
+		defer q.queueByIDLock.Unlock()
+		for key := range q.queueByID {
 			queueCp[key] = &entity.Queue{
 				ID: key,
 				// todo: other field
@@ -45,32 +50,6 @@ func (q *queueManager) GetAll() map[string]*entity.Queue {
 	}()
 
 	return queueCp
-}
-
-// Add let's user specify how the worker will execute the task
-func (q *queueManager) Add(ctx context.Context, id string, queue chan<- *taskExecutionRuntimeView) *queueManager {
-	queue2 := make(chan *TaskExecutionRuntime)
-	go func() {
-		defer close(queue2)
-		for task := range queue2 {
-			t := &taskExecutionRuntimeView{base: task}
-			queue <- t
-		}
-	}()
-
-	func() {
-		q.queueByIDLock.Lock()
-		defer q.queueByIDLock.Unlock()
-		q.queueByID[id] = queue2
-	}()
-
-	func() {
-		q.queueDataLock.Lock()
-		defer q.queueDataLock.Unlock()
-		q.queueData[id] = &queueState{}
-	}()
-
-	return q
 }
 
 type Executor func(ctx context.Context, input any) (any, error)
@@ -118,34 +97,17 @@ func (q *queueManager) AddFunction(ctx context.Context, id string, ngoroutine in
 		}
 	}()
 
-	fnWithHarness := taskFunctionHarness(ctx, q.raftClient, fn, lok)
-
-	for range ngoroutine {
-		go func() {
-			defer close(queue)
-
-			for task := range queue {
-				// todo: more proper context handlling & app shutdown handling
-				if ctx.Err() != nil {
-					break
-				}
-
-				fnWithHarness(task)
-			}
-		}()
-	}
-
+	// Register by ID
 	func() {
 		q.queueByIDLock.Lock()
 		defer q.queueByIDLock.Unlock()
-		q.queueByID[id] = queue
-	}()
-
-	func() {
-		q.queueDataLock.Lock()
-		defer q.queueDataLock.Unlock()
-		q.queueData[id] = &queueState{
-			logBuf: logBuf,
+		q.queueByID[id] = &queueState{
+			queue:      queue,
+			logBuf:     logBuf,
+			fn:         fn,
+			ngoroutine: ngoroutine,
+			id:         id,
+			log:        lok,
 		}
 	}()
 
@@ -155,4 +117,30 @@ func (q *queueManager) AddFunction(ctx context.Context, id string, ngoroutine in
 func (q *queueManager) WithLogProducer(logProducer func(logger *slog.Logger)) *queueManager {
 	q.logProducer = logProducer
 	return q
+}
+
+func (q *queueManager) Start(ctx context.Context, client *statemachine.Client) error {
+	func() {
+		q.queueByIDLock.Lock()
+		defer q.queueByIDLock.Unlock()
+		for _, queue := range q.queueByID {
+
+			fnWithHarness := taskFunctionHarness(ctx, queue.fn, queue.log, client)
+			for range queue.ngoroutine {
+				q.wg.Go(func() {
+
+					for task := range queue.queue {
+						// todo: more proper context handlling & app shutdown handling
+						if ctx.Err() != nil {
+							break
+						}
+
+						fnWithHarness(task)
+					}
+				})
+			}
+		}
+	}()
+
+	return nil
 }
