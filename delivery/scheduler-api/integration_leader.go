@@ -85,9 +85,20 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64) {
 		})
 	}
 
+	defer func() {
+		log.Printf("leader: resigning from being a leader term=%v leaderId=%v", term, leaderID)
+	}()
+
 	for {
 		select {
+		case <-ctx.Done():
+			return
+
 		case t := <-ls.ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
+
 			// check tasks that has empty assignment / unhealthy node
 			err := ls.periodicCheck(ctx, t)
 			if err != nil {
@@ -95,6 +106,10 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64) {
 			}
 
 		case msg := <-ls.subscription.Listen():
+			if ctx.Err() != nil {
+				return
+			}
+
 			t := time.Now()
 
 			switch evt := msg.(type) {
@@ -154,8 +169,6 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64) {
 			default:
 				// log.Printf("Unknown job evt")
 			}
-		case <-ctx.Done():
-			return
 		}
 	}
 }
