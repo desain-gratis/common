@@ -44,7 +44,7 @@ type ExecutionState struct {
 	CompletedAt *time.Time `json:"completed_at"`
 	Output      any        `json:"output,omitempty"`
 	Error       any        `json:"error,omitempty"`
-	AllowRetry  bool       `json:"allow_retry,omitempty"`
+	AllowRetry  *bool      `json:"allow_retry,omitempty"`
 	Attempt     int        `json:"attempt,omitempty"`
 }
 

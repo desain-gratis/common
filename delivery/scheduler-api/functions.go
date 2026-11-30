@@ -73,9 +73,11 @@ func taskFunctionHarness(ctx context.Context, fn Executor, log *slog.Logger, cli
 
 		runAt := time.Now().In(taskExec.UserTime.Location())
 		taskExec.Status = entity.ExecutionStatusInProgress
-		taskExec.ExecutionState = &entity.ExecutionState{
-			ActualRunAt: &runAt,
+		if taskExec.ExecutionState == nil {
+			taskExec.ExecutionState = &entity.ExecutionState{}
 		}
+		taskExec.ExecutionState.ActualRunAt = &runAt
+		taskExec.ExecutionState.Attempt = taskExec.ExecutionState.Attempt + 1
 
 		log.Info(fmt.Sprintf("worker: updating task execution, from %v to %v", fromStatus, entity.ExecutionStatusInProgress))
 
