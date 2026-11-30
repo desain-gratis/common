@@ -89,11 +89,11 @@ func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time, init bool) {
 	before := t0.Add(materializeExecutionPeriod)
 	assigned := entity.AssignmentStatusAssigned
 
-	statusFilter := []entity.ExecutionStatus{entity.ExecutionStatusPending}
+	statusFilter := []entity.ExecutionStatus{entity.ExecutionStatusPending, entity.ExecutionStatusInterrupted}
 
-	// at init, include task in progress and interrupted to continue
+	// only at init, include task in progress and interrupted to continue
 	if init {
-		statusFilter = append(statusFilter, entity.ExecutionStatusInProgress, entity.ExecutionStatusInterrupted)
+		statusFilter = append(statusFilter, entity.ExecutionStatusInProgress)
 	}
 
 	filter := statemachine.TaskExecutionFilter{
@@ -112,10 +112,12 @@ func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time, init bool) {
 				continue
 			}
 
-			// always re-attempt interrupted task at init
-			// this different than task retry / re-start (which will create new task, and orchestrated from leader)
-			if init && task.Status == entity.ExecutionStatusInProgress || task.Status == entity.ExecutionStatusInterrupted {
-				task.Status = entity.ExecutionStatusPending
+			// at init, change previously in progress task for this node to pending/interrupted ()
+			if init && task.Status == entity.ExecutionStatusInProgress {
+				task.Status = entity.ExecutionStatusInterrupted
+				if task.ExecutionState == nil {
+					task.ExecutionState = &entity.ExecutionState{}
+				}
 				task.ExecutionState.Attempt = task.ExecutionState.Attempt + 1
 			}
 
@@ -171,6 +173,13 @@ func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 				switch evt := msg.(type) {
 				case statemachine.EventTaskExecutionUpdated:
 					w.checkCancellation(ctx, evt)
+
+					// TODO: refactor
+					// ignore: live update with status interrupted ()
+					if evt.Status == entity.ExecutionStatusInterrupted {
+						continue
+					}
+
 					w.loadTaskExec(ctx, evt)
 				}
 			}
@@ -273,7 +282,7 @@ func (w *worker) checkCancellation(_ context.Context, taskExec *entity.TaskExecu
 // it also initialize context used for the execution
 func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecution) {
 	// if it's not pending
-	if taskExec.Status != entity.ExecutionStatusPending {
+	if taskExec.Status != entity.ExecutionStatusPending && taskExec.Status != entity.ExecutionStatusInterrupted {
 		return
 	}
 
