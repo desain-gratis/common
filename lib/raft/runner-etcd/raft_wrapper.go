@@ -168,6 +168,37 @@ func (rc *RaftWrapper) Propose(ctx context.Context, value any) (any, error) {
 	return result.Data, result.Error
 }
 
+func (rc *RaftWrapper) ProposeAsync(ctx context.Context, value any) error {
+	if rc == nil {
+		return fmt.Errorf("empty raft instance")
+	}
+
+	reqPayload, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+
+	// entry wrapper
+
+	data := dgraft.EntryV2{
+		SourceNodeID: rc.id,
+		Data:         reqPayload,
+	}
+
+	// todo: use proto
+	wrappedPayload, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+
+	err = rc.node.Propose(ctx, wrappedPayload)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
 func (rc *RaftWrapper) serveRaft(ctx context.Context) {
 	// send proposals over raft
 	go func() {
