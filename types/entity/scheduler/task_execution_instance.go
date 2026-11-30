@@ -45,7 +45,7 @@ type ExecutionState struct {
 	Output      any        `json:"output,omitempty"`
 	Error       any        `json:"error,omitempty"`
 	AllowRetry  bool       `json:"allow_retry,omitempty"`
-	CountRetry  int        `json:"count_retry,omitempty"`
+	Attempt     int        `json:"attempt,omitempty"`
 }
 
 type TaskExecutionMode string

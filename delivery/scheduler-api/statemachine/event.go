@@ -12,6 +12,7 @@ type EventRecurringTaskCreated *entity.RecurringTask
 type EventRecurringTaskUpdated *entity.RecurringTask
 type EventRecurringTaskGenerated *entity.RecurringTask
 type EventWorkerAvailable *entity.Worker
+type EventWorkerShutdown *entity.Worker
 
 type EventTaskExecutionCreated *entity.TaskExecution
 

@@ -2,7 +2,6 @@ package schedulerapi
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -81,7 +80,7 @@ func taskFunctionHarness(ctx context.Context, fn Executor, log *slog.Logger, cli
 		log.Info(fmt.Sprintf("worker: updating task execution, from %v to %v", fromStatus, entity.ExecutionStatusInProgress))
 
 		// update before
-		_, err := client.Propose(ctx, statemachine.UpdateTaskExecution(taskExec.TaskExecution))
+		err := client.ProposeAsync(ctx, statemachine.UpdateTaskExecution(taskExec.TaskExecution))
 		if err != nil {
 			log.Error("worker: failed to update task execution", slog.String("err", err.Error()))
 			return
@@ -98,28 +97,14 @@ func taskFunctionHarness(ctx context.Context, fn Executor, log *slog.Logger, cli
 		tctx = WithLogger(tctx, log)
 		out, err := fn(tctx, taskExec.Input)
 
-		// in case of task exec cancellation, we allow function to gracefully close,
-		// but will NOT report anything back to the state machine (because it's a top down process)
 		if tctx.Err() != nil {
 			cause := context.Cause(tctx)
-			if errors.Is(cause, ErrTaskExecutionCancelled) {
-				log.Info("worker: " + cause.Error())
-				return
-			}
+			log.Info("worker: context cancelled, " + cause.Error())
+			return
 		}
 
 		if err != nil {
 			taskExec.Status = entity.ExecutionStatusFailed
-
-			// now we use err (instead of tctx.Err()), to allow to fit in user's fn graceful response
-			if errors.Is(err, ErrWorkerInterrupted) {
-				taskExec.Status = entity.ExecutionStatusInterrupted
-				taskExec.ExecutionState.AllowRetry = true
-			}
-
-			if errors.Is(err, ErrRetryable) {
-				taskExec.ExecutionState.AllowRetry = true
-			}
 		} else {
 			taskExec.Status = entity.ExecutionStatusSucceed
 		}
@@ -135,12 +120,13 @@ func taskFunctionHarness(ctx context.Context, fn Executor, log *slog.Logger, cli
 		// update after
 		// TODO: maybe make outside the raft.
 		log.Info(fmt.Sprintf("worker: updating task execution, from %v to %v", entity.ExecutionStatusInProgress, taskExec.Status))
-		_, err = client.Propose(ctx, statemachine.UpdateTaskExecution(taskExec.TaskExecution))
+		err = client.ProposeAsync(ctx, statemachine.UpdateTaskExecution(taskExec.TaskExecution))
 		if err != nil {
 			// failed to inform cluster back. Leader's timeout mechanism will kick in.
 			log.Error("worker: failed to update task execution", slog.String("err", err.Error()))
 			return
 		}
+
 		log.Info("worker: finished updating task execution")
 	}
 }

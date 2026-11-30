@@ -47,8 +47,17 @@ func (c *Client) Subscribe(ctx context.Context) (notifier.Subscription, error) {
 	return subs, nil
 }
 
-// Propose convenient function
 func (c *Client) Propose(ctx context.Context, request any) (any, error) {
+	return c.propose(ctx, request, false)
+}
+
+func (c *Client) ProposeAsync(ctx context.Context, request any) error {
+	_, err := c.propose(ctx, request, true)
+	return err
+}
+
+// Propose convenient function
+func (c *Client) propose(ctx context.Context, request any, async bool) (any, error) {
 	var command Command
 
 	switch req := request.(type) {
@@ -64,6 +73,8 @@ func (c *Client) Propose(ctx context.Context, request any) (any, error) {
 		command = Command_Worker_UpdateTaskExecution
 	case UpdateAvailability:
 		command = Command_Worker_UpdateAvailability
+	case NotifyShutdown:
+		command = Command_Worker_NotifyShutdown
 	default:
 		return nil, fmt.Errorf("unsupported type %T", req)
 	}
@@ -77,6 +88,15 @@ func (c *Client) Propose(ctx context.Context, request any) (any, error) {
 
 	ctx2, cancel := context.WithTimeout(ctx, 5*time.Second) // IMPORTANT to avoid stuck; TODO: ALL USE TIMEOUT FOR DG
 	defer cancel()
+
+	if async {
+		err := c.raftClient.ProposeAsync(ctx2, cmdWrap)
+		if err != nil {
+			return nil, err
+		}
+
+		return "success", nil // placeholder
+	}
 
 	result, err := c.raftClient.Propose(ctx2, cmdWrap)
 	if err != nil {

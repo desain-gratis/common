@@ -187,6 +187,25 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 		m.topic.Broadcast(ctx, EventWorkerAvailable(result))
 		return "SUCCESS", nil
 
+	case Command_Worker_NotifyShutdown:
+		w, err := parseAs[NotifyShutdown](cmd.Value)
+		if err != nil {
+			return nil, err
+		}
+
+		// simple validation, only the shutting-down worker can sent the notification
+		if w.IdInt == entry.SourceNodeID {
+			return nil, fmt.Errorf("invalid request: can only be sent for respective worker")
+		}
+
+		err = m.taskExecutionUsecaseV2.SetStatus(ctx, entry.SourceNodeID, entity.ExecutionStatusInterrupted)
+		if err != nil {
+			return nil, err
+		}
+
+		m.topic.Broadcast(ctx, EventWorkerShutdown(w))
+
+		return "SUCCESS", nil
 	default:
 		return nil, fmt.Errorf("%w command: %s", errors.ErrUnsupported, cmd.Name)
 	}

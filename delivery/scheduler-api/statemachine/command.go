@@ -29,6 +29,9 @@ const (
 
 	// Worker update availability
 	Command_Worker_UpdateAvailability Command = "worker.availability.update"
+
+	// Worker notify shutdown
+	Command_Worker_NotifyShutdown Command = "worker.notify-shutdown"
 )
 
 type CreateRecurringTask struct {
@@ -48,6 +51,7 @@ type CreateTaskExecution *entity.TaskExecution
 type UpdateTaskExecution *entity.TaskExecution
 
 type UpdateAvailability *entity.Worker
+type NotifyShutdown *entity.Worker
 
 type ReassignNode struct {
 	FromNode uint64

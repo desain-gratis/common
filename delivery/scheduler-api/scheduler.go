@@ -53,6 +53,8 @@ type replicatedScheduler struct {
 	// raft handler
 	raftwrapper *runneretcd.RaftWrapper
 	client      *statemachine.Client
+
+	meta *entity.Worker
 }
 
 type Config struct {
@@ -171,6 +173,8 @@ func (w *replicatedScheduler) Start(raftwrapper *runneretcd.RaftWrapper, queue *
 		wdata.Host = w.config.Host
 	}
 
+	w.meta = wdata
+
 	log.Println("start the worker")
 
 	// todo: maybe in one go with above update availability, we also subscribe
@@ -260,6 +264,12 @@ func (w *replicatedScheduler) Shutdown(ctx context.Context) error {
 	// close the worker: stop listenning for any new update
 	log.Println("scheduler: closing worker")
 	w.worker.close(ctx)
+
+	// Also tells that this worker is ready to receive task
+	err := w.client.ProposeAsync(ctx, statemachine.NotifyShutdown(w.meta))
+	if err != nil {
+		return err
+	}
 
 	// todo:
 	log.Println("scheduler: closing tail log server")

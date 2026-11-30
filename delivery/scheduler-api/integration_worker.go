@@ -91,6 +91,7 @@ func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time, init bool) {
 
 	statusFilter := []entity.ExecutionStatus{entity.ExecutionStatusPending}
 
+	// at init, include task in progress and interrupted to continue
 	if init {
 		statusFilter = append(statusFilter, entity.ExecutionStatusInProgress, entity.ExecutionStatusInterrupted)
 	}
@@ -111,13 +112,11 @@ func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time, init bool) {
 				continue
 			}
 
-			// change all as pending
-			if init {
-				if task.Status == entity.ExecutionStatusInProgress || task.Status == entity.ExecutionStatusInterrupted {
-					task.Status = entity.ExecutionStatusPending
-					task.ExecutionMode = entity.TaskExecutionModeImmediate
-					task.ExecutionState.CountRetry++
-				}
+			// always re-attempt interrupted task at init
+			// this different than task retry / re-start (which will create new task, and orchestrated from leader)
+			if init && task.Status == entity.ExecutionStatusInProgress || task.Status == entity.ExecutionStatusInterrupted {
+				task.Status = entity.ExecutionStatusPending
+				task.ExecutionState.Attempt = task.ExecutionState.Attempt + 1
 			}
 
 			// Process task.
@@ -139,17 +138,26 @@ func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time, init bool) {
 // Start the worker)
 func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 	w.id = client.ID()
+
+	// get the latest update from the raft
 	subscriber, err := client.Subscribe(ctx)
 	if err != nil {
 		return err
 	}
 
+	// make sure we don't miss any update while doing init
 	subscriber.Start()
 
+	log.Println("worker: load worker & loading pending task")
+
+	// start the queue executor
 	w.queue.start(ctx, client) // todo: refactormaxxing
+
 	w.loadPendingTask(ctx, time.Now(), true)
 
-	poll := time.NewTicker(30 * time.Second)
+	poll := time.NewTicker(5 * time.Second)
+
+	// start consuming event update from the state machine
 	go func() {
 		defer poll.Stop()
 
