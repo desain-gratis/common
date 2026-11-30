@@ -44,7 +44,7 @@ type TaskExecutionUsecase interface {
 		indexes ...string,
 	) (chan *TaskExecutionHourlyCount, chan error)
 
-	SetStatus(ctx context.Context, workerID uint64, targetStatus entity.ExecutionStatus) error
+	Interrupt(ctx context.Context, workerID uint64, targetStatus entity.ExecutionStatus) error
 }
 
 type TaskExecutionFilter struct {

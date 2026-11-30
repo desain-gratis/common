@@ -467,10 +467,11 @@ func (t *teStorageChDB) GetHourlyCount(
 	return resultCh, errCh
 }
 
-func (t *teStorageChDB) SetStatus(ctx context.Context, workerID uint64, targetStatus entity.ExecutionStatus) error {
+// Interrupt all in progress task of a node
+func (t *teStorageChDB) Interrupt(ctx context.Context, workerID uint64, targetStatus entity.ExecutionStatus) error {
 	_, err := t.db.QueryContext(ctx, `ALTER TABLE scheduler.task_execution
 		UPDATE execution_status = ?
-		WHERE assignment_assigned_node = ?;`, string(targetStatus), workerID)
+		WHERE assignment_assigned_node = ? AND execution_status = ?;`, string(targetStatus), workerID, entity.ExecutionStatusInProgress)
 
 	return err
 }

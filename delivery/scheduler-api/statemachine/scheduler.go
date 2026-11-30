@@ -198,7 +198,7 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 			return nil, fmt.Errorf("invalid request: can only be sent for respective worker")
 		}
 
-		err = m.taskExecutionUsecaseV2.SetStatus(ctx, entry.SourceNodeID, entity.ExecutionStatusInterrupted)
+		err = m.taskExecutionUsecaseV2.Interrupt(ctx, entry.SourceNodeID, entity.ExecutionStatusInterrupted)
 		if err != nil {
 			return nil, err
 		}

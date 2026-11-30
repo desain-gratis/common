@@ -115,10 +115,6 @@ func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time, init bool) {
 			// at init, change previously in progress task for this node to pending/interrupted ()
 			if init && task.Status == entity.ExecutionStatusInProgress {
 				task.Status = entity.ExecutionStatusInterrupted
-				if task.ExecutionState == nil {
-					task.ExecutionState = &entity.ExecutionState{}
-				}
-				task.ExecutionState.Attempt = task.ExecutionState.Attempt + 1
 			}
 
 			// Process task.
