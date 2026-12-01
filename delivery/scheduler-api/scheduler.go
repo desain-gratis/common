@@ -14,6 +14,7 @@ import (
 	content_chdb "github.com/desain-gratis/common/delivery/mycontent-api/storage/content/chdb"
 	"github.com/desain-gratis/common/delivery/scheduler-api/statemachine"
 	"github.com/desain-gratis/common/lib/notifier"
+	notifier_api "github.com/desain-gratis/common/lib/notifier/api"
 	notifier_impl "github.com/desain-gratis/common/lib/notifier/impl"
 	runneretcd "github.com/desain-gratis/common/lib/raft/runner-etcd"
 	entity "github.com/desain-gratis/common/types/entity/scheduler"
@@ -199,7 +200,16 @@ func (w *replicatedScheduler) Start(raftwrapper *runneretcd.RaftWrapper, queue *
 // HttpHandler pre-made HTTPHandler to interact with the scheduler
 func (w *replicatedScheduler) HttpHandler(raftWrapper *runneretcd.RaftWrapper) *httpAPI {
 	client := statemachine.NewClient(raftWrapper)
-	return &httpAPI{raftClient: client, tes: w.taskExecutionUsecase, worker: w.worker, ctx: w.ctx}
+
+	eventsApi := notifier_api.NewTopicAPI(w.StateMachineEvent)
+
+	return &httpAPI{
+		raftClient: client,
+		tes:        w.taskExecutionUsecase,
+		worker:     w.worker,
+		ctx:        w.ctx,
+		eventsApi:  eventsApi,
+	}
 }
 
 // todo: provide good default

@@ -17,6 +17,7 @@ import (
 
 	"github.com/desain-gratis/common/delivery/mycontent-api/mycontent"
 	"github.com/desain-gratis/common/delivery/scheduler-api/statemachine"
+	notifier_api "github.com/desain-gratis/common/lib/notifier/api"
 	entity "github.com/desain-gratis/common/types/entity/scheduler"
 	"github.com/google/uuid"
 	"github.com/julienschmidt/httprouter"
@@ -28,6 +29,7 @@ type httpAPI struct {
 	raftClient StateMachineClient
 	tes        statemachine.TaskExecutionUsecase
 	ctx        context.Context
+	eventsApi  *notifier_api.Api
 }
 
 func (h *httpAPI) Hello(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
@@ -647,5 +649,63 @@ func (q *httpAPI) tailLogAll(
 		w.Write(line)
 		w.Write([]byte{'\n'})
 		flusher.Flush()
+	}
+}
+
+func (q *httpAPI) Websocket(whitelist []string) httprouter.Handle {
+	return func(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
+		reqNs := r.URL.Query().Get("namespace")
+		q.eventsApi.Websocket(q.ctx, whitelist, filterNamespace(reqNs), transformTaskExecutionEvent)
+	}
+}
+
+// filterNamespace generic filter
+// (I think can be removed)
+func filterNamespace(reqNs string) func(any) bool {
+	return func(msg any) bool {
+		var ns string
+
+		switch t := msg.(type) {
+		case statemachine.EventTaskExecutionCreated:
+			ns = t.Ns
+		case statemachine.EventTaskExecutionUpdated:
+			ns = t.Ns
+		case statemachine.EventWorkerAvailable:
+			ns = t.Ns
+		case statemachine.EventWorkerShutdown:
+			return true
+		}
+
+		nsMatch := reqNs == ns
+		if reqNs == "*" || reqNs == "" {
+			nsMatch = true
+		}
+
+		return !(nsMatch)
+	}
+}
+
+// transform to event type
+func transformTaskExecutionEvent(msg any) any {
+	var eventName string
+	var te *entity.TaskExecution
+
+	switch value := msg.(type) {
+	case statemachine.EventTaskExecutionCreated:
+		eventName = "task-execution-created"
+		te = value
+	case statemachine.EventTaskExecutionUpdated:
+		eventName = "task-execution-updated"
+		te = value
+	}
+
+	if te == nil {
+		return "-"
+	}
+
+	// make it fair so it's like the websocket
+	return map[string]any{
+		"table":          eventName,
+		"task_execution": te,
 	}
 }

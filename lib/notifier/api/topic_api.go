@@ -18,15 +18,15 @@ import (
 	"github.com/desain-gratis/common/lib/notifier/impl"
 )
 
-type api struct {
+type Api struct {
 	topic notifier.Topic
 }
 
-func NewTopicAPI(topic notifier.Topic) *api {
-	return &api{topic: topic}
+func NewTopicAPI(topic notifier.Topic) *Api {
+	return &Api{topic: topic}
 }
 
-func (a *api) Metrics(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
+func (a *Api) Metrics(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
 	stat, ok := a.topic.(notifier.Metric)
 	if !ok {
 		http.Error(w, "topic implementation does not support metric query", http.StatusInternalServerError)
@@ -47,11 +47,11 @@ func (a *api) Metrics(w http.ResponseWriter, r *http.Request, p httprouter.Param
 // 1. if we not yet press enter, already started the connection.
 // 2. if we open multiple, they do not create new (it seems reusing the old connection?)
 // .   WORKAROUND: add random values to the URL param
-func (a *api) Tail(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
+func (a *Api) Tail(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
 	a.TailTransform(nil)(w, r, p)
 }
 
-func (a *api) TailTransform(filterFunc func(msg any) bool, transform ...func(any) any) func(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
+func (a *Api) TailTransform(filterFunc func(msg any) bool, transform ...func(any) any) func(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
 	return func(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
 		flusher, ok := w.(http.Flusher)
 		if !ok {
@@ -85,7 +85,7 @@ func (a *api) TailTransform(filterFunc func(msg any) bool, transform ...func(any
 
 // http util helper to publish directly
 // for debugging only, only support consumer inside the same process
-func (a *api) Publish(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
+func (a *Api) Publish(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
 	b, err := io.ReadAll(r.Body)
 	if err != nil {
 		w.WriteHeader(http.StatusNoContent)
@@ -103,7 +103,7 @@ func (a *api) Publish(w http.ResponseWriter, r *http.Request, p httprouter.Param
 //		"https://dxb-keenan.tailnet-ee99.ts.net",
 //		"https://mb.desain.gratis",
 //	}
-func (a *api) Websocket(appCtx context.Context, originPatterns []string, filterFunc func(msg any) bool, transform ...func(any) any) func(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
+func (a *Api) Websocket(appCtx context.Context, originPatterns []string, filterFunc func(msg any) bool, transform ...func(any) any) func(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
 	// TODO: later you can create your own hander;
 	// this one is just for convenience
 	return func(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
