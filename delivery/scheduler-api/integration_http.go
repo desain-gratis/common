@@ -652,10 +652,12 @@ func (q *httpAPI) tailLogAll(
 	}
 }
 
+// Websocket is a wrapper to the notifier's event API
+// to broadcast statemachine event update
 func (q *httpAPI) Websocket(whitelist []string) httprouter.Handle {
 	return func(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
 		reqNs := r.URL.Query().Get("namespace")
-		q.eventsApi.Websocket(q.ctx, whitelist, filterNamespace(reqNs), transformTaskExecutionEvent)
+		q.eventsApi.Websocket(q.ctx, whitelist, filterNamespace(reqNs), transformTaskExecutionEvent)(w, r, p)
 	}
 }
 

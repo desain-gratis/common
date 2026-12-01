@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -103,6 +102,8 @@ func (a *Api) Publish(w http.ResponseWriter, r *http.Request, p httprouter.Param
 //		"https://dxb-keenan.tailnet-ee99.ts.net",
 //		"https://mb.desain.gratis",
 //	}
+//
+// TODO:: FIX WS IMPLEMENTATION (appCtx)
 func (a *Api) Websocket(appCtx context.Context, originPatterns []string, filterFunc func(msg any) bool, transform ...func(any) any) func(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
 	// TODO: later you can create your own hander;
 	// this one is just for convenience
@@ -117,10 +118,6 @@ func (a *Api) Websocket(appCtx context.Context, originPatterns []string, filterF
 			return
 		}
 		defer c.Close(websocket.StatusNormalClosure, "super duper X")
-
-		wsWg := r.Context().Value("ws-wg").(*sync.WaitGroup)
-		wsWg.Add(1)
-		defer wsWg.Done()
 
 		lctx, lcancel := context.WithCancel(ctx)
 		pctx, pcancel := context.WithCancel(context.Background())
@@ -175,6 +172,8 @@ func (a *Api) Websocket(appCtx context.Context, originPatterns []string, filterF
 				cancelSubscribe(errors.New("server closed"))
 			case <-pctx.Done():
 				cancelSubscribe(errors.New("client closed"))
+			case <-appCtx.Done():
+				cancelSubscribe(errors.New("server closed")) // todo: unify
 			}
 		}()
 
