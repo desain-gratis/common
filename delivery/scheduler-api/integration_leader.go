@@ -108,7 +108,6 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 			}
 
 			// check tasks that has empty assignment / unhealthy node
-			log.Printf("scheduler-api leader: [debug] leader main poll")
 			err := ls.periodicCheck(ctx, t)
 			if err != nil {
 				log.Printf("leader: error during periodic check: %v", err)

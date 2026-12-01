@@ -173,7 +173,6 @@ func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 					return
 				}
 
-				log.Printf("scheduler-api worker: [debug] pending task poll")
 				w.loadPendingTask(ctx, t, false)
 			case msg := <-subscriber.Listen():
 				if ctx.Err() != nil {
