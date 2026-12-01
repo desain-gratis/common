@@ -120,7 +120,7 @@ func (rc *RaftWrapper) Start(leaderListener dgraft.LeaderListener) error {
 
 	err := rc.transport.Start()
 	if err != nil {
-		return err
+		return fmt.Errorf("raftwrapper: failed to start transport err=%w", err)
 	}
 
 	for i := range rc.peers { // right now start first and then add..

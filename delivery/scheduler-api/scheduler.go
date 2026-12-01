@@ -3,6 +3,7 @@ package schedulerapi
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"log"
 	"strconv"
 	"sync"
@@ -85,13 +86,13 @@ func NewReplicatedScheduler(ctx context.Context, namespace string, conn *sql.DB,
 	// worker registry
 	workerStorage, err := content_chdb.New(ctx, conn, statemachine.TableWorker, 0)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("scheduler-api: failed to load worker storage err=%w", err)
 	}
 
 	// base recurring task storage
 	recurringTaskStorage, err := content_chdb.New(ctx, conn, statemachine.TableRecurringTask, 0)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("scheduler-api: failed to load recurring task storage err=%w", err)
 	}
 
 	// for easy access in the code
@@ -103,7 +104,7 @@ func NewReplicatedScheduler(ctx context.Context, namespace string, conn *sql.DB,
 	taskExecStorage := statemachine.NewClickhouseTaskExecutionStorage(conn)
 	err = taskExecStorage.Init(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("scheduler-api: failed to load task execution storage err=%w", err)
 	}
 
 	worker := newWorker(
@@ -140,11 +141,12 @@ func NewReplicatedScheduler(ctx context.Context, namespace string, conn *sql.DB,
 }
 
 func (w *replicatedScheduler) Start(raftwrapper *runneretcd.RaftWrapper, queue *queueManager) error {
-	log.Println("start the raft")
+	log.Println("scheduler-api: starting the raft")
+
 	// Start the raft engine
 	err := raftwrapper.Start(w.OnBecomingRaftLeader)
 	if err != nil {
-		log.Printf("err running replicated scheduler: %v", err)
+		return fmt.Errorf("scheduler-api: failed to start raft wrapper err=%w", err)
 	}
 
 	// Get the client to communicate with the state machine
@@ -175,7 +177,7 @@ func (w *replicatedScheduler) Start(raftwrapper *runneretcd.RaftWrapper, queue *
 
 	w.meta = wdata
 
-	log.Println("start the worker")
+	log.Println("scheduler-api: start the worker")
 
 	// todo: maybe in one go with above update availability, we also subscribe
 	err = w.worker.start(ctx, client)
@@ -215,6 +217,8 @@ func QueueBuilder(logDir string) *queueManager {
 // Called everytime becoming raft leader
 // Context will be cancelled when stepping down from raft leader
 func (w *replicatedScheduler) OnBecomingRaftLeader(ctx context.Context, term uint64, leaderID uint64) error {
+	log.Printf("scheduler-api leader: becoming leader at term=%v id=%v", term, leaderID)
+
 	ticker := time.NewTicker(5 * time.Second) // todo: maybe separate health tick & task execution tick
 
 	timers := make(map[string]*time.Timer)
@@ -228,6 +232,7 @@ func (w *replicatedScheduler) OnBecomingRaftLeader(ctx context.Context, term uin
 
 	subscription, err := client.Subscribe(ctx)
 	if err != nil {
+		log.Printf("scheduler-api leader: failed to subscribe to state machine term=%v err=%v id=%v", term, err, leaderID)
 		return err
 	}
 
@@ -251,9 +256,12 @@ func (w *replicatedScheduler) OnBecomingRaftLeader(ctx context.Context, term uin
 		preferredWorker: 0,
 	}
 
+	log.Printf("scheduler-api leader: starting the main leader goroutine term=%v id=%v", term, leaderID)
+
+	t := time.Now()
 	go func(term, leaderID uint64) {
 		defer ticker.Stop()
-		ls.Handler(ctx, term, leaderID)
+		ls.Handler(ctx, term, leaderID, t)
 	}(term, leaderID)
 
 	return nil
@@ -262,7 +270,7 @@ func (w *replicatedScheduler) OnBecomingRaftLeader(ctx context.Context, term uin
 // Shutdown: include raft shutdown, so no need to call the raft shutdown
 func (w *replicatedScheduler) Shutdown(ctx context.Context) error {
 	// close the worker: stop listenning for any new update
-	log.Println("scheduler: closing worker")
+	log.Println("scheduler-api: closing worker")
 	w.worker.close(ctx)
 
 	// Also tells that this worker is ready to receive task
@@ -272,10 +280,10 @@ func (w *replicatedScheduler) Shutdown(ctx context.Context) error {
 	}
 
 	// todo:
-	log.Println("scheduler: closing tail log server")
+	log.Println("scheduler-api: closing tail log server")
 	w.cancel(ErrWorkerInterrupted)
 
-	log.Println("scheduler: closing raft")
+	log.Println("scheduler-api: closing raft")
 	if err := w.raftwrapper.Shutdown(ctx); err != nil {
 		return err
 	}

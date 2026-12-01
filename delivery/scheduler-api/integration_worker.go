@@ -84,8 +84,6 @@ func newWorker(
 }
 
 func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time, init bool) {
-	// TODO: refactor
-	// only load task that will be executed in the next 3 hour
 	before := t0.Add(materializeExecutionPeriod)
 	assigned := entity.AssignmentStatusAssigned
 
@@ -103,6 +101,8 @@ func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time, init bool) {
 		AssignedNode:     []uint64{w.id},
 	}
 
+	var pendingTaskCount int
+
 	taskCh, errCh := w.teStorageV2.GetAllWithFilter(ctx, filter, w.namespace)
 	for taskCh != nil || errCh != nil {
 		select {
@@ -116,6 +116,8 @@ func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time, init bool) {
 			if init && task.Status == entity.ExecutionStatusInProgress {
 				task.Status = entity.ExecutionStatusInterrupted
 			}
+
+			pendingTaskCount++
 
 			// Process task.
 			w.loadTaskExec(ctx, task)
@@ -131,46 +133,65 @@ func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time, init bool) {
 			}
 		}
 	}
+
+	log.Printf("scheduler-api worker: detected %v pending task", pendingTaskCount)
 }
 
 // Start the worker)
 func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 	w.id = client.ID()
 
-	// get the latest update from the raft
-	subscriber, err := client.Subscribe(ctx)
-	if err != nil {
-		return err
-	}
-
-	// make sure we don't miss any update while doing init
-	subscriber.Start()
-
-	log.Println("worker: load worker & loading pending task")
-
-	// start the queue executor
+	log.Printf("scheduler-api worker: starting executor queue worker id=%v", w.id)
 	w.queue.start(ctx, client) // todo: refactormaxxing
 
-	w.loadPendingTask(ctx, time.Now(), true)
+	log.Println("scheduler-api worker: subscribing to state-machine event")
+	subscriber, err := client.Subscribe(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to subscribe to scheduler's raft event err=%w", err)
+	}
+	subscriber.Start()
+
+	t0 := time.Now()
+
+	log.Println("scheduler-api worker: load pending task")
+	w.loadPendingTask(ctx, t0, true)
 
 	poll := time.NewTicker(5 * time.Second)
 
-	// start consuming event update from the state machine
+	log.Println("scheduler-api worker: starting the worker main goroutine")
 	go func() {
+		defer log.Println("scheduler-api worker: stopped the worker main goroutine")
 		defer poll.Stop()
 
 		for {
 			select {
-			case <-ctx.Done():
+			case err := <-ctx.Done():
+				log.Printf("scheduler-api worker: context finished err=%v", err)
 			case t := <-poll.C:
-				w.loadPendingTask(ctx, t, false)
+				if ctx.Err() != nil {
+					log.Printf("scheduler-api worker: context finished err=%v", err)
+					return
+				}
 
+				log.Printf("scheduler-api worker: [debug] pending task poll")
+				w.loadPendingTask(ctx, t, false)
 			case msg := <-subscriber.Listen():
+				if ctx.Err() != nil {
+					log.Printf("scheduler-api worker: context finished err=%v", err)
+					return
+				}
+
 				switch evt := msg.(type) {
 				case statemachine.EventTaskExecutionUpdated:
-					w.checkCancellation(ctx, evt)
+					log.Printf("scheduler-api worker: received task execution update event from the state machine")
 
-					// TODO: refactor
+					cancelled := w.checkCancellation(ctx, evt)
+					if cancelled {
+						log.Printf("scheduler-api worker: task=%v of queue=%v cancelled", evt.Id, evt.QueueID)
+						continue
+					}
+
+					// TODO: refactor (or mabye with function called check interrupt)
 					// ignore: live update with status interrupted ()
 					if evt.Status == entity.ExecutionStatusInterrupted {
 						continue
@@ -239,24 +260,24 @@ func (w *worker) cleanUp(taskExec *TaskExecutionRuntime) {
 }
 
 // for loaded task (in memory), we should check whether it's still relevant or not
-func (w *worker) checkCancellation(_ context.Context, taskExec *entity.TaskExecution) {
+func (w *worker) checkCancellation(_ context.Context, taskExec *entity.TaskExecution) bool {
 	taskCoord := queueTaskPair{taskExec.QueueID, taskExec.Id}
 	prev, ok := w.scheduled[taskCoord]
 	if !ok {
 		// no need to listen update, since it's already gone
-		return
+		return false
 	}
 
 	// task has been re-queued
 	if taskExec.AssignmentState == nil {
 		prev.Cancel(ErrTaskExecutionReAssigned)
-		return
+		return true
 	}
 
 	// task no longer ours :(
 	if taskExec.AssignmentState.AssignedTo != w.id {
 		prev.Cancel(ErrTaskExecutionReAssigned)
-		return
+		return true
 	}
 
 	// user cancels the task
@@ -269,9 +290,11 @@ func (w *worker) checkCancellation(_ context.Context, taskExec *entity.TaskExecu
 			} else {
 				prev.Cancel(ErrTaskExecutionCancelled)
 			}
+			return true
 		}
-		return
 	}
+
+	return false
 }
 
 // loadTaskExec "materialize" task execution into an in-memory data structure, ready to be executed
@@ -293,9 +316,18 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 	}
 
 	if taskExec.ScheduledRunAt.After(time.Now().Add(materializeExecutionPeriod)) {
-		// to soon to load
-		// use the polling mechanism later
-		log.Printf("the task %v is past 3 hours from now (%v), I'll schedule it later.", taskExec.Id, taskExec.ScheduledRunAt)
+		log.Printf("scheduler-api worker: the task=%v (queue=%v) is past 3 hours from now (%v), I'll schedule it later.", taskExec.Id, taskExec.QueueID, taskExec.ScheduledRunAt)
+		return
+	}
+
+	var isLoadedAlready bool
+	func() {
+		defer w.scheduledLock.Unlock()
+		w.scheduledLock.Lock()
+		_, isLoadedAlready = w.scheduled[queueTaskPair{taskExec.QueueID, taskExec.Id}]
+	}()
+	if isLoadedAlready {
+		// we already hold the task in memory
 		return
 	}
 
@@ -321,23 +353,14 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 	if !queueFound {
 		// todo: queue validation should happens at creation
 		// and additional handling..
-		return
-	}
-
-	var isLoadedAlready bool
-	func() {
-		defer w.scheduledLock.Unlock()
-		w.scheduledLock.Lock()
-		_, isLoadedAlready = w.scheduled[queueTaskPair{taskExec.QueueID, taskExec.Id}]
-	}()
-	if isLoadedAlready {
-		// we already hold the task in memory
+		log.Printf("scheduler-api worker: queue=%v not found. Ignoring task=%v ", taskExec.QueueID, taskExec.Id)
 		return
 	}
 
 	select {
 	case <-w.drain:
 		// draining the worker of any new task
+		log.Printf("scheduler-api worker: worker is draining, will not load any new task")
 		return
 	default:
 	}
@@ -364,7 +387,7 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 			select {
 			case q <- taskExecRuntime:
 			default:
-				log.Printf("worker: queue starting to get full~")
+				log.Printf("scheduler-api worker: queue starting to get full~")
 			}
 		}()
 	case entity.TaskExecutionModeRecurring, entity.TaskExecutionModeScheduled:
@@ -421,11 +444,11 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 func (w *worker) close(ctx context.Context) error {
 	// signal to stop loading / taking new task to execute in worker
 	// the source raft may still be active
-	log.Println("worker: drain")
+	log.Println("scheduler-api worker: drain")
 	close(w.drain)
 
 	// signal all of the loaded task that we're closing
-	log.Println("worker: cancelling all the tasks")
+	log.Println("scheduler-api worker: cancelling all the tasks")
 	func() {
 		w.scheduledLock.Lock()
 		defer w.scheduledLock.Unlock()
@@ -443,7 +466,7 @@ func (w *worker) close(ctx context.Context) error {
 
 	w.queue.close(ctx)
 
-	log.Println("worker: CLOSED PROPERLY")
+	log.Println("scheduler-api worker: closed properly")
 
 	return nil
 }

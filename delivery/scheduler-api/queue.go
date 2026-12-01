@@ -148,7 +148,7 @@ func (q *queueManager) start(ctx context.Context, client *statemachine.Client) e
 }
 
 func (q *queueManager) close(ctx context.Context) error {
-	log.Println("closing all daqueue")
+	log.Println("scheduler-api queue: draining the queue")
 	func() {
 		q.queueByIDLock.Lock()
 		defer q.queueByIDLock.Unlock()
@@ -158,9 +158,8 @@ func (q *queueManager) close(ctx context.Context) error {
 		}
 	}()
 
-	log.Println("wait finish daqueue")
 	q.wg.Wait()
-	log.Println("daqueue finish")
+	log.Println("scheduler-api queue: queue drained")
 
 	// close the log file
 	// func() {

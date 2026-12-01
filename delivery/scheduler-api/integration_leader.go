@@ -61,16 +61,22 @@ func getTask(taskish any) *entity.RecurringTask {
 }
 
 // Main loop for leader
-func (ls *leader) Handler(ctx context.Context, term, leaderID uint64) {
-	_ = ls.periodicCheck(ctx, time.Now())
-
-	// todo: refactor
-	t := time.Now()
-	// todo pt in function
-	allRecurringTasks, err := ls.taskDefinitionStoreRO.Get(ctx, ls.namespace, nil, "")
+func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Time) {
+	log.Printf("scheduler-api leader: initial check")
+	err := ls.periodicCheck(ctx, t)
 	if err != nil {
+		log.Printf("scheduler-api leader: failed to do initial periodic check")
 		return
 	}
+
+	log.Printf("scheduler-api leader: loading recurring task definition")
+	allRecurringTasks, err := ls.taskDefinitionStoreRO.Get(ctx, ls.namespace, nil, "")
+	if err != nil {
+		log.Printf("scheduler-api leader: failed to load initial task definition")
+		return
+	}
+
+	log.Printf("scheduler-api leader: schedule re-generate task executions")
 	for _, task := range allRecurringTasks {
 		nextGenerate := t // immediate for new task
 		if task.State != nil {
@@ -80,26 +86,29 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64) {
 		time.AfterFunc(time.Until(nextGenerate)/2, func() {
 			err := ls.triggerGenerate(ctx, task, t)
 			if err != nil {
-				log.Printf("leader: err creating scheduled task execution instances %v", err)
+				log.Printf("scheduler-api leader: err creating scheduled task execution instances %v", err)
 			}
 		})
 	}
 
 	defer func() {
-		log.Printf("leader: resigning from being a leader term=%v leaderId=%v", term, leaderID)
+		log.Printf("scheduler-api leader: resigning from being a leader term=%v leaderId=%v", term, leaderID)
 	}()
 
 	for {
 		select {
-		case <-ctx.Done():
+		case err := <-ctx.Done():
+			log.Printf("scheduler-api leader: leader context finished err=%v term=%v leaderId=%v", err, term, leaderID)
 			return
 
 		case t := <-ls.ticker.C:
 			if ctx.Err() != nil {
+				log.Printf("scheduler-api leader: leader context finished err=%v term=%v leaderId=%v", err, term, leaderID)
 				return
 			}
 
 			// check tasks that has empty assignment / unhealthy node
+			log.Printf("scheduler-api leader: [debug] leader main poll")
 			err := ls.periodicCheck(ctx, t)
 			if err != nil {
 				log.Printf("leader: error during periodic check: %v", err)
@@ -107,6 +116,7 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64) {
 
 		case msg := <-ls.subscription.Listen():
 			if ctx.Err() != nil {
+				log.Printf("scheduler-api leader: leader context finished err=%v term=%v leaderId=%v", err, term, leaderID)
 				return
 			}
 
@@ -114,22 +124,26 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64) {
 
 			switch evt := msg.(type) {
 			case statemachine.EventRecurringTaskCreated:
+				log.Printf("scheduler-api leader: received recurring task created event ")
 				task := getTask(evt)
 				if task == nil {
 					// TODO: error inside the raft app, can check which causes empty event
-					log.Printf("leader: lah task nya nil")
+					log.Printf("scheduler-api leader: lah task nya nil")
 					continue
 				}
-				log.Printf("leader: a new recurring task has come. Triggering generate %v", task.Id)
+
+				log.Printf("scheduler-api leader: a new recurring task has come. Triggering generate %v (q=%v)", task.Id, task.QueueID)
 				err = ls.triggerGenerate(ctx, task, t)
 				if err != nil {
-					log.Printf("leader: failed to trigger generate %v", err)
+					log.Printf("scheduler-api leader: failed to trigger generate %v", err)
 				}
+
 			case statemachine.EventRecurringTaskGenerated:
+				log.Printf("scheduler-api leader: received recurring task generated event")
 				task := getTask(evt)
 				if task == nil {
 					// TODO: error inside the raft app, can check which causes empty event
-					log.Printf("leader: lah task nya nil")
+					log.Printf("scheduler-api leader: lah task nya nil")
 					continue
 				}
 
@@ -141,29 +155,32 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64) {
 					nextGenerate = start.Add(end.Sub(start) / 2)
 				}
 
-				log.Printf("leader: recurring task %v has been generated, scheduling next trigger at %v", task.Id, nextGenerate)
+				log.Printf("scheduler-api leader: recurring task %v has been generated, scheduling next trigger at %v", task.Id, nextGenerate)
 
 				time.AfterFunc(time.Until(nextGenerate), func() {
 					t := time.Now()
-					log.Printf("leader: duar! %v", t)
+					log.Printf("scheduler-api leader: regenerating recurring task t=%v recurringTaskId=%v", t, task.Id)
 
 					err := ls.triggerGenerate(ctx, task, t)
 					if err != nil {
-						log.Printf("leader: err creating scheduled task execution instances %v", err)
+						log.Printf("scheduler-api leader: err creating scheduled task execution instances %v", err)
 					}
 				})
+
 			case statemachine.EventTaskExecutionCreated:
+				log.Printf("scheduler-api leader: received task execution created, preparing to assign")
 				taskExec := (*entity.TaskExecution)(evt)
 				if ls.preferredWorker == 0 {
 					// should be fatal, since it's should be assigned during the first periodicCheck()
-					log.Printf("leader: no healthy UID during task assignment")
+					log.Printf("scheduler-api leader: no healthy UID during task assignment")
 					continue
 				}
 				ls.assignPendingTask(ctx, ls.preferredWorker, taskExec, t)
 			case statemachine.EventWorkerAvailable:
+				log.Printf("scheduler-api leader: received worker available event")
 				err := ls.periodicCheck(ctx, t)
 				if err != nil {
-					log.Printf("leader: error during periodic check: %v", err)
+					log.Printf("scheduler-api leader: error during periodic check: %v", err)
 				}
 
 			default:
@@ -192,7 +209,7 @@ func (ls *leader) periodicCheck(ctx context.Context, t0 time.Time) error {
 	// todo: use cache
 	workers, err := ls.workerStoreRO.Get(ctx, ls.namespace, nil, "")
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to get worker data: %w", err)
 	}
 
 	workersMap := make(map[uint64]*entity.Worker)
@@ -228,7 +245,7 @@ func (ls *leader) periodicCheck(ctx context.Context, t0 time.Time) error {
 	}
 
 	if healthyCount == 0 {
-		return fmt.Errorf("leader: no healthy node")
+		return fmt.Errorf("no healthy node")
 	}
 
 	// assign preferred worker from healthy node
@@ -245,8 +262,15 @@ func (ls *leader) periodicCheck(ctx context.Context, t0 time.Time) error {
 		}
 	}
 
-	_ = ls.assignPendingTasks(ctx, ls.preferredWorker, t0)
-	_ = ls.reassignTasksFromUnhealthyNode(ctx, ls.preferredWorker, t0)
+	err = ls.assignPendingTasks(ctx, ls.preferredWorker, t0)
+	if err != nil {
+		return err
+	}
+
+	err = ls.reassignTasksFromUnhealthyNode(ctx, ls.preferredWorker, t0)
+	if err != nil {
+		return err
+	}
 
 	return nil
 }
