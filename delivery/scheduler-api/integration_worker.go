@@ -133,8 +133,6 @@ func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time, init bool) {
 			}
 		}
 	}
-
-	log.Printf("scheduler-api worker: detected %v pending task", pendingTaskCount)
 }
 
 // Start the worker)
@@ -167,6 +165,7 @@ func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 			select {
 			case err := <-ctx.Done():
 				log.Printf("scheduler-api worker: context finished err=%v", err)
+				return
 			case t := <-poll.C:
 				if ctx.Err() != nil {
 					log.Printf("scheduler-api worker: context finished err=%v", err)
@@ -363,6 +362,8 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 		return
 	default:
 	}
+
+	defer log.Printf("scheduler-api worker: taskId=%v queueId=%v ns=%v loaded", taskExec.Id, taskExec.QueueID, taskExec.Ns)
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	taskExecRuntime := &TaskExecutionRuntime{

@@ -642,14 +642,16 @@ func (rc *RaftWrapper) stop(ctx context.Context) error {
 	rc.Logger.Info("RW stop: shutting down raft http")
 	rc.stopHTTP(ctx) // stop the HTTP
 
+	// "drain" first I guess,  before closing the commitC
+	// I hope the .Ready() channel will stop
+	rc.Logger.Info("RW stop: stopping raft")
+	rc.node.Stop()
+	rc.Logger.Info("RW stop: raft stopped")
+
 	rc.Logger.Info("RW stop: closing channels")
 	close(rc.commitC)
 	close(rc.errorC)
 	close(rc.leaderC)
-
-	rc.Logger.Info("RW stop: stopping raft")
-	rc.node.Stop()
-	rc.Logger.Info("RW stop: raft stopped")
 
 	return nil
 }
