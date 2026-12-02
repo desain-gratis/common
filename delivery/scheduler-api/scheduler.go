@@ -3,8 +3,10 @@ package schedulerapi
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
-	"log"
+	"io"
+	"log/slog"
 	"strconv"
 	"sync"
 	"time"
@@ -18,6 +20,8 @@ import (
 	notifier_impl "github.com/desain-gratis/common/lib/notifier/impl"
 	runneretcd "github.com/desain-gratis/common/lib/raft/runner-etcd"
 	entity "github.com/desain-gratis/common/types/entity/scheduler"
+	"github.com/magicaltux/ringbuf"
+	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 type StateMachineClient interface {
@@ -57,6 +61,9 @@ type replicatedScheduler struct {
 	client      *statemachine.Client
 
 	meta *entity.Worker
+
+	log    *slog.Logger
+	logBuf *ringbuf.Writer
 }
 
 type Config struct {
@@ -68,6 +75,7 @@ type Config struct {
 	// Log URL to allow access to the log tail / live tail
 	LogTailUrl string `json:"log_tail_url"`
 
+	LogDirectory string `json:"log_directory"`
 	// Other config such as region.. etc..
 }
 
@@ -108,11 +116,18 @@ func NewReplicatedScheduler(ctx context.Context, namespace string, conn *sql.DB,
 		return nil, fmt.Errorf("scheduler-api: failed to load task execution storage err=%w", err)
 	}
 
+	// todo refactormaxxing
+	logBuf, log, err := initLog(config.LogDirectory)
+	if err != nil {
+		return nil, fmt.Errorf("scheduler-api: failed to init log %w", err)
+	}
+
 	worker := newWorker(
 		namespace,
 		workerStorageUsecase,
 		recurringTaskStorageUsecase,
 		taskExecStorage,
+		log,
 	)
 
 	topic := notifier_impl.NewStandardTopic()
@@ -128,6 +143,7 @@ func NewReplicatedScheduler(ctx context.Context, namespace string, conn *sql.DB,
 	)
 
 	// todo: make storage read only for user
+	// refactor
 	return &replicatedScheduler{
 		namespace:            namespace,
 		worker:               worker,
@@ -138,11 +154,13 @@ func NewReplicatedScheduler(ctx context.Context, namespace string, conn *sql.DB,
 		StateMachine:         storageStateMachine,
 		StateMachineEvent:    topic,
 		config:               config,
+		log:                  log,
+		logBuf:               logBuf,
 	}, nil
 }
 
 func (w *replicatedScheduler) Start(raftwrapper *runneretcd.RaftWrapper, queue *queueManager) error {
-	log.Println("scheduler-api: starting the raft")
+	w.log.Info("scheduler-api: starting the raft")
 
 	// Start the raft engine
 	err := raftwrapper.Start(w.OnBecomingRaftLeader)
@@ -178,7 +196,7 @@ func (w *replicatedScheduler) Start(raftwrapper *runneretcd.RaftWrapper, queue *
 
 	w.meta = wdata
 
-	log.Println("scheduler-api: start the worker")
+	w.log.Info("scheduler-api: start the worker")
 
 	// todo: maybe in one go with above update availability, we also subscribe
 	err = w.worker.start(ctx, client)
@@ -186,7 +204,7 @@ func (w *replicatedScheduler) Start(raftwrapper *runneretcd.RaftWrapper, queue *
 		return err
 	}
 
-	log.Println("scheduler-api: update availability")
+	w.log.Info("scheduler-api: update availability")
 
 	// Also tells that this worker is ready to receive task
 	_, err = client.Propose(ctx, statemachine.UpdateAvailability(wdata))
@@ -227,7 +245,14 @@ func QueueBuilder(logDir string) *queueManager {
 // Called everytime becoming raft leader
 // Context will be cancelled when stepping down from raft leader
 func (w *replicatedScheduler) OnBecomingRaftLeader(ctx context.Context, term uint64, leaderID uint64) error {
-	log.Printf("scheduler-api leader: becoming leader at term=%v id=%v", term, leaderID)
+	_log := w.log.
+		With("worker_id", w.worker.id).
+		With("component", "leader").
+		With("term", term)
+
+	ctx = withLog(ctx, _log)
+
+	logger(ctx).Info("becoming leader")
 
 	ticker := time.NewTicker(5 * time.Second) // todo: maybe separate health tick & task execution tick
 
@@ -242,7 +267,7 @@ func (w *replicatedScheduler) OnBecomingRaftLeader(ctx context.Context, term uin
 
 	subscription, err := client.Subscribe(ctx)
 	if err != nil {
-		log.Printf("scheduler-api leader: failed to subscribe to state machine term=%v err=%v id=%v", term, err, leaderID)
+		logger(ctx).Error("failed to subscribe to state machine event")
 		return err
 	}
 
@@ -266,7 +291,7 @@ func (w *replicatedScheduler) OnBecomingRaftLeader(ctx context.Context, term uin
 		preferredWorker: 0,
 	}
 
-	log.Printf("scheduler-api leader: starting the main leader goroutine term=%v id=%v", term, leaderID)
+	logger(ctx).Info("starting the main leader goroutine")
 
 	t := time.Now()
 	go func(term, leaderID uint64) {
@@ -280,7 +305,7 @@ func (w *replicatedScheduler) OnBecomingRaftLeader(ctx context.Context, term uin
 // Shutdown: include raft shutdown, so no need to call the raft shutdown
 func (w *replicatedScheduler) Shutdown(ctx context.Context) error {
 	// close the worker: stop listenning for any new update
-	log.Println("scheduler-api: closing worker")
+	w.log.Info("scheduler-api: closing worker")
 	w.worker.close(ctx)
 
 	// Also tells that this worker is ready to receive task
@@ -290,13 +315,54 @@ func (w *replicatedScheduler) Shutdown(ctx context.Context) error {
 	}
 
 	// todo:
-	log.Println("scheduler-api: closing tail log server")
+	w.log.Info("scheduler-api: closing tail log server")
 	w.cancel(ErrWorkerInterrupted)
 
-	log.Println("scheduler-api: closing raft")
+	w.log.Info("scheduler-api: closing raft")
 	if err := w.raftwrapper.Shutdown(ctx); err != nil {
 		return err
 	}
 
 	return nil
+}
+
+func initLog(logDir string) (*ringbuf.Writer, *slog.Logger, error) {
+	logBuf, err := ringbuf.New(10 * 1024 * 1024) // 1MB ring buffer for logs
+	if err != nil {
+		// TODO
+		return nil, nil, err
+	}
+
+	reada := logBuf.BlockingReader()
+
+	// TODO:
+	if logDir == "" {
+		logDir = "/var/log"
+	}
+
+	// todo: in different func
+	llogger := &lumberjack.Logger{
+		Filename: logDir + "/scheduler.log", // todo: worker log path handling
+	}
+
+	logger := slog.New(slog.NewTextHandler(logBuf, nil))
+
+	// File writer of the ring buffer
+	go func() {
+		defer reada.Close()
+		defer llogger.Close()
+
+		for {
+			// TODO: not use Copy / split to check context done
+			_, err := io.Copy(llogger, reada)
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				return
+			}
+		}
+	}()
+
+	return logBuf, logger, nil
 }

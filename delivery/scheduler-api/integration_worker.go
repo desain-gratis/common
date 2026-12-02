@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -51,6 +52,8 @@ type worker struct {
 	timeBucket     map[timeQueue][]*TaskExecutionRuntime
 	timeBucketLock *sync.Mutex
 
+	log *slog.Logger
+
 	// stop loading any new task
 	drain chan struct{}
 }
@@ -67,6 +70,7 @@ func newWorker(
 	workerStoreRO *mycontent_base.Handler[*entity.Worker],
 	taskDefinitionStoreRO *mycontent_base.Handler[*entity.RecurringTask],
 	teStorageV2 statemachine.TaskExecutionUsecase,
+	log *slog.Logger,
 ) *worker {
 	return &worker{
 		namespace:             namespace,
@@ -79,6 +83,7 @@ func newWorker(
 		timeBucketLock:        &sync.Mutex{},
 		queue:                 nil,
 		id:                    0,
+		log:                   log,
 		drain:                 make(chan struct{}),
 	}
 }
@@ -139,10 +144,16 @@ func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time, init bool) {
 func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 	w.id = client.ID()
 
-	log.Printf("scheduler-api worker: starting executor queue worker id=%v", w.id)
+	_log := w.log
+
+	ctx = withLog(ctx, _log)
+
+	logger(ctx).Info("worker: starting executor queue")
+
 	w.queue.start(ctx, client) // todo: refactormaxxing
 
-	log.Println("scheduler-api worker: subscribing to state-machine event")
+	logger(ctx).Info("worker: subscribing to state-machine event")
+
 	subscriber, err := client.Subscribe(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to subscribe to scheduler's raft event err=%w", err)
@@ -151,47 +162,91 @@ func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 
 	t0 := time.Now()
 
-	log.Println("scheduler-api worker: load pending task")
+	logger(ctx).Info("worker: initial load pending task")
 	w.loadPendingTask(ctx, t0, true)
 
 	poll := time.NewTicker(5 * time.Second)
 
-	log.Println("scheduler-api worker: starting the worker main goroutine")
+	logger(ctx).Info("worker: starting the worker main goroutine")
 	go func() {
-		defer log.Println("scheduler-api worker: stopped the worker main goroutine")
+		defer logger(ctx).Info("worker: stopped the worker main goroutine")
+
 		defer poll.Stop()
 
 		for {
 			select {
-			case err := <-ctx.Done():
-				log.Printf("scheduler-api worker: context finished err=%v", err)
+			case <-ctx.Done():
+				err := ctx.Err()
+				logger(ctx).Error("worker: context finished", slog.String("err", err.Error()))
 				return
 			case t := <-poll.C:
 				if ctx.Err() != nil {
-					log.Printf("scheduler-api worker: context finished err=%v", err)
+					logger(ctx).Error("worker: context finished (poll)", slog.String("err", err.Error()))
 					return
 				}
 
 				w.loadPendingTask(ctx, t, false)
 			case msg := <-subscriber.Listen():
 				if ctx.Err() != nil {
-					log.Printf("scheduler-api worker: context finished err=%v", err)
+					logger(ctx).Error("worker: context finished (listen)", slog.String("err", err.Error()))
 					return
 				}
 
 				switch evt := msg.(type) {
 				case statemachine.EventTaskExecutionUpdated:
-					log.Printf("scheduler-api worker: received task execution update event from the state machine")
+
+					// todo: refactor
+					_log := logger(ctx).With("task_id", evt.Id).
+						With("queue_id", evt.QueueID).
+						With("ns", evt.Ns).
+						With("status", evt.Status).
+						With("assignment_status", evt.AssignmentStatus).
+						With("event", "task-execution-updated")
+
+					if evt.RecurringTaskID != nil {
+						_log = _log.With("recurring_task_id", *evt.RecurringTaskID)
+					}
+
+					if evt.ParentId != nil {
+						_log = _log.With("parent_task_id", *evt.ParentId)
+					}
+
+					ctx := withLog(ctx, _log)
+
+					logger(ctx).Info("worker: received task execution update event from the state machine")
 
 					cancelled := w.checkCancellation(ctx, evt)
 					if cancelled {
-						log.Printf("scheduler-api worker: task=%v of queue=%v cancelled", evt.Id, evt.QueueID)
+						logger(ctx).Error("worker: task execution cancelled")
 						continue
 					}
 
 					// TODO: refactor (or mabye with function called check interrupt)
 					// ignore: live update with status interrupted ()
 					if evt.Status == entity.ExecutionStatusInterrupted {
+						logger(ctx).Debug("excluding interrupted task")
+						continue
+					}
+
+					// if it's not pending
+					if evt.Status != entity.ExecutionStatusPending && evt.Status != entity.ExecutionStatusInterrupted {
+						continue
+					}
+
+					// if it's not assigned
+					if evt.AssignmentState == nil {
+						continue
+					}
+
+					// if it's not our task
+					if evt.AssignmentState.AssignedTo != w.id {
+						continue
+					}
+
+					if evt.ScheduledRunAt.After(time.Now().Add(materializeExecutionPeriod)) {
+						logger(ctx).Debug(
+							"the task is past 3 hours from now, schedule it later.",
+						)
 						continue
 					}
 
@@ -200,6 +255,8 @@ func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 			}
 		}
 	}()
+
+	// TODO: clean-up finished task goroutine
 
 	return nil
 }
@@ -298,26 +355,6 @@ func (w *worker) checkCancellation(_ context.Context, taskExec *entity.TaskExecu
 // loadTaskExec "materialize" task execution into an in-memory data structure, ready to be executed
 // it also initialize context used for the execution
 func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecution) {
-	// if it's not pending
-	if taskExec.Status != entity.ExecutionStatusPending && taskExec.Status != entity.ExecutionStatusInterrupted {
-		return
-	}
-
-	// if it's not assigned
-	if taskExec.AssignmentState == nil {
-		return
-	}
-
-	// if it's not our task
-	if taskExec.AssignmentState.AssignedTo != w.id {
-		return
-	}
-
-	if taskExec.ScheduledRunAt.After(time.Now().Add(materializeExecutionPeriod)) {
-		log.Printf("scheduler-api worker: the task=%v (queue=%v) is past 3 hours from now (%v), I'll schedule it later.", taskExec.Id, taskExec.QueueID, taskExec.ScheduledRunAt)
-		return
-	}
-
 	var isLoadedAlready bool
 	func() {
 		defer w.scheduledLock.Unlock()
@@ -351,45 +388,43 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 	if !queueFound {
 		// todo: queue validation should happens at creation
 		// and additional handling..
-		log.Printf("scheduler-api worker: queue=%v not found. Ignoring task=%v ", taskExec.QueueID, taskExec.Id)
+		logger(ctx).Error("worker: queue not found. ignoring task.")
 		return
 	}
 
 	select {
 	case <-w.drain:
 		// draining the worker of any new task
-		log.Printf("scheduler-api worker: worker is draining, will not load any new task")
+		logger(ctx).Error("worker: worker is closing. ignoring task.")
 		return
 	default:
 	}
 
-	defer log.Printf("scheduler-api worker: taskId=%v queueId=%v ns=%v loaded", taskExec.Id, taskExec.QueueID, taskExec.Ns)
+	tq := timeQueue{taskExec.ScheduledRunAt, taskExec.QueueID}
+	var newTimeBucket bool
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	taskExecRuntime := &TaskExecutionRuntime{
 		TaskExecution: taskExec, ctx: ctx, cancel: cancel,
 	}
 
-	// reference for future
-	func() {
-		defer w.scheduledLock.Unlock()
-		w.scheduledLock.Lock()
-		w.scheduled[queueTaskPair{taskExec.QueueID, taskExec.Id}] = taskExecRuntime
-	}()
-
-	tq := timeQueue{taskExec.ScheduledRunAt, taskExec.QueueID}
-	var newTimeBucket bool
-
 	switch taskExec.ExecutionMode {
 	case entity.TaskExecutionModeImmediate:
-		// TODO: maybe there is another better approach to queue immediate tasks
+		func() {
+			defer w.scheduledLock.Unlock()
+			w.scheduledLock.Lock()
+			w.scheduled[queueTaskPair{taskExec.QueueID, taskExec.Id}] = taskExecRuntime
+		}()
+
 		go func() {
 			select {
 			case q <- taskExecRuntime:
+				logger(ctx).Info("worker: queued for immediate execution")
 			default:
-				log.Printf("scheduler-api worker: queue starting to get full~")
+				logger(ctx).Warn("failed to queue for immediate execution, will schedule for later")
 			}
 		}()
+
 	case entity.TaskExecutionModeRecurring, entity.TaskExecutionModeScheduled:
 		// initialize
 		func() {
@@ -400,10 +435,23 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 				w.timeBucket[tq] = make([]*TaskExecutionRuntime, 0)
 				newTimeBucket = true
 			}
+
 			w.timeBucket[tq] = append(w.timeBucket[tq], taskExecRuntime)
 		}()
 
-		// log.Printf("worker: got task execution assignment updated event (%v)", mode)
+		// for reference
+		func() {
+			defer w.scheduledLock.Unlock()
+			w.scheduledLock.Lock()
+			w.scheduled[queueTaskPair{taskExec.QueueID, taskExec.Id}] = taskExecRuntime
+		}()
+
+		logger(ctx).Info(
+			fmt.Sprintf(
+				"queued scheduled task execution at %v",
+				taskExec.ScheduledRunAt.In(taskExec.UserTime.Location()),
+			),
+		)
 
 		if newTimeBucket {
 			executeAt := time.Until(tq.taskScheduledRunAt)
@@ -444,11 +492,11 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 func (w *worker) close(ctx context.Context) error {
 	// signal to stop loading / taking new task to execute in worker
 	// the source raft may still be active
-	log.Println("scheduler-api worker: drain")
+	log.Println("drain")
 	close(w.drain)
 
 	// signal all of the loaded task that we're closing
-	log.Println("scheduler-api worker: cancelling all the tasks")
+	log.Println("cancelling all the tasks")
 	func() {
 		w.scheduledLock.Lock()
 		defer w.scheduledLock.Unlock()
@@ -466,7 +514,7 @@ func (w *worker) close(ctx context.Context) error {
 
 	w.queue.close(ctx)
 
-	log.Println("scheduler-api worker: closed properly")
+	log.Println("closed properly")
 
 	return nil
 }
@@ -474,4 +522,17 @@ func (w *worker) close(ctx context.Context) error {
 type timeQueue struct {
 	taskScheduledRunAt time.Time
 	queueID            string
+}
+
+// todo: move to util
+type logKey string
+
+const lk logKey = "log"
+
+func withLog(ctx context.Context, log *slog.Logger) context.Context {
+	return context.WithValue(ctx, lk, log)
+}
+
+func logger(ctx context.Context) *slog.Logger {
+	return ctx.Value(lk).(*slog.Logger)
 }
