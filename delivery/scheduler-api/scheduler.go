@@ -186,7 +186,7 @@ func (w *replicatedScheduler) Start(raftwrapper *runneretcd.RaftWrapper, queue *
 		return err
 	}
 
-	log.Println("update availability")
+	log.Println("scheduler-api: update availability")
 
 	// Also tells that this worker is ready to receive task
 	_, err = client.Propose(ctx, statemachine.UpdateAvailability(wdata))
