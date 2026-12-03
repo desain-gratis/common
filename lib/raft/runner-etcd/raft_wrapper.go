@@ -232,6 +232,7 @@ func (rc *RaftWrapper) serveRaft(ctx context.Context) {
 
 	// event loop on raft state machine updates
 	go func() {
+		defer log.Println("NOOO, Exiting za Ready() loop")
 		var lt leaderTracker
 
 		snap, err := rc.raftStorage.Snapshot()
@@ -255,6 +256,8 @@ func (rc *RaftWrapper) serveRaft(ctx context.Context) {
 
 			// store raft entries to wal, then publish over commit channel
 			case rd := <-rc.node.Ready():
+				t0 := time.Now() // TODO: use metric instead
+
 				// 1. SAVE IN ADVANCE (TO DISK)
 				if !raft.IsEmptySnap(rd.Snapshot) {
 					// Save snapshot from raft (not from our initialization code) to disk immediately.
@@ -299,6 +302,8 @@ func (rc *RaftWrapper) serveRaft(ctx context.Context) {
 				// Leadership change event
 				rc.detectLeadershipChange(&lt, &rd)
 
+				t1 := time.Now()
+
 				// 4. APPLY
 				applyDoneC, ok := rc.publishEntries(rc.entriesToApply(rd.CommittedEntries))
 				if !ok {
@@ -313,16 +318,24 @@ func (rc *RaftWrapper) serveRaft(ctx context.Context) {
 				// see inside this method
 				rc.maybeTriggerSnapshot(applyDoneC)
 
+				applyTime := time.Since(t1).Seconds()
+
 				// TODO: important, on after apply () should be made here.
 
 				rc.node.Advance()
+
+				// TODO: refactor all logging omg
+				log.Printf("raftwrapper: advanced in %.1f s / %.1f s", time.Since(t0).Seconds(), applyTime)
 
 			case err := <-rc.transport.ErrorC:
 				rc.writeError(err)
 				return
 
 			case <-rc.stopc:
-				rc.stop(ctx)
+				err := rc.stop(ctx)
+				if err != nil {
+					log.Fatal("ready: 5. failed to publish/apply entries")
+				}
 				return
 			}
 		}
@@ -589,6 +602,10 @@ func (rc *RaftWrapper) maybeTriggerSnapshot(applyDoneC <-chan struct{}) {
 		return
 	}
 
+	t0 := time.Now()
+
+	log.Printf("raftwrapper: trigger snapshot, waiting apply finished")
+
 	// wait until all committed entries are applied (or server is closed)
 	if applyDoneC != nil {
 		select {
@@ -597,6 +614,8 @@ func (rc *RaftWrapper) maybeTriggerSnapshot(applyDoneC <-chan struct{}) {
 			return
 		}
 	}
+
+	log.Printf("raftwrapper: apply done finished.. (%vs)", time.Since(t0).Seconds())
 
 	// take a "photo" snapshot of the storage as source of truth; used by the raft framework
 	// It seems it's used by Raft in Snapshot() method. In our case, it also response back to us for saving externally.
@@ -654,6 +673,7 @@ func (rc *RaftWrapper) maybeTriggerSnapshot(applyDoneC <-chan struct{}) {
 		if !errors.Is(err, raft.ErrCompacted) {
 			panic(err)
 		}
+		log.Printf("raftwrapper:  err compacting err=%v", err)
 	} else {
 		rc.Logger.Info("Compacted log", zap.Uint64("compact-index", compactIndex))
 	}
