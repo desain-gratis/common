@@ -87,6 +87,7 @@ func taskFunctionHarness(ctx context.Context, fn Executor, log *slog.Logger, cli
 		if err != nil {
 			if errors.Is(err, statemachine.ErrInvalidOperation) {
 				log.Warn("worker: task has been re-assigned, will not execute", slog.String("err", err.Error()))
+				// TODO: all, cleaning maxxing
 				return
 			}
 			log.Error("worker: failed to update task execution", slog.String("err", err.Error()))

@@ -249,6 +249,39 @@ func (rc *RaftWrapper) serveRaft(ctx context.Context) {
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
 
+		rm := make(chan readyMetric)
+
+		go func() {
+			tickStat := time.NewTicker(5 * time.Second)
+			defer tickStat.Stop()
+
+			var readyStat, applyStat streamStat
+
+			for {
+				select {
+				case <-rc.stopc:
+					return
+
+				case <-tickStat.C:
+					log.Printf(
+						"raftwrapper: advanced in 5s: ready avg=%s max=%s, apply avg=%s max=%s (n=%d)",
+						readyStat.Avg(),
+						readyStat.max,
+						applyStat.Avg(),
+						applyStat.max,
+						readyStat.n,
+					)
+
+					readyStat = streamStat{}
+					applyStat = streamStat{}
+
+				case metric := <-rm:
+					readyStat.Add(metric.ready)
+					applyStat.Add(metric.apply)
+				}
+			}
+		}()
+
 		for {
 			select {
 			case <-ticker.C:
@@ -318,14 +351,21 @@ func (rc *RaftWrapper) serveRaft(ctx context.Context) {
 				// see inside this method
 				rc.maybeTriggerSnapshot(applyDoneC)
 
-				applyTime := time.Since(t1).Seconds()
+				applyTime := time.Since(t1)
 
 				// TODO: important, on after apply () should be made here.
 
 				rc.node.Advance()
 
-				// TODO: refactor all logging omg
-				log.Printf("raftwrapper: advanced in %.1f s / %.1f s", time.Since(t0).Seconds(), applyTime)
+				metric := readyMetric{
+					ready: time.Since(t0),
+					apply: applyTime,
+				}
+
+				select {
+				case rm <- metric:
+				default:
+				}
 
 			case err := <-rc.transport.ErrorC:
 				rc.writeError(err)
@@ -727,4 +767,30 @@ func (rc *RaftWrapper) writeError(err error) {
 	close(rc.errorC)
 	rc.node.Stop()
 	close(rc.leaderC)
+}
+
+type readyMetric struct {
+	ready time.Duration
+	apply time.Duration
+}
+
+type streamStat struct {
+	n   int
+	sum time.Duration
+	max time.Duration
+}
+
+func (s *streamStat) Add(d time.Duration) {
+	s.n++
+	s.sum += d
+	if d > s.max {
+		s.max = d
+	}
+}
+
+func (s streamStat) Avg() time.Duration {
+	if s.n == 0 {
+		return 0
+	}
+	return s.sum / time.Duration(s.n)
 }
