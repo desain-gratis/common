@@ -434,6 +434,34 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 		}()
 
 	case entity.TaskExecutionModeRecurring, entity.TaskExecutionModeScheduled:
+		executeAt := time.Until(tq.taskScheduledRunAt)
+
+		// TODO: fine tune (eg maybe grace period etc.)
+		if executeAt <= 0 {
+			go func() {
+				select {
+				case q <- taskExecRuntime:
+					logger(ctx).Info("worker: queued for immediate execution (scheduled in progress / interrupted task)")
+
+					func() {
+						defer w.scheduledLock.Unlock()
+						w.scheduledLock.Lock()
+						w.scheduled[queueTaskPair{taskExec.QueueID, taskExec.Id}] = taskExecRuntime
+					}()
+
+					logger(ctx).Info(
+						fmt.Sprintf(
+							"worker: immediate task execution at %v",
+							taskExec.ScheduledRunAt.In(taskExec.UserTime.Location()),
+						),
+					)
+				default:
+					logger(ctx).Warn("worker: failed to queue for immediate execution (scheduled missed/interrupted task)")
+				}
+			}()
+			break
+		}
+
 		// initialize
 		func() {
 			defer w.timeBucketLock.Unlock()
@@ -461,21 +489,6 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 			),
 		)
 
-		executeAt := time.Until(tq.taskScheduledRunAt)
-
-		// TODO: fine tune (eg maybe grace period etc.)
-		if executeAt <= 0 {
-			go func() {
-				select {
-				case q <- taskExecRuntime:
-					logger(ctx).Info("worker: queued for immediate execution (scheduled in progress / interrupted task)")
-				default:
-					logger(ctx).Warn("worker: failed to queue for immediate execution (scheduled missed/interrupted task)")
-				}
-			}()
-			break
-		}
-
 		// TODO: handle expired time bucket & various edge cases. important
 
 		if newTimeBucket {
@@ -485,6 +498,8 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 					defer w.timeBucketLock.Unlock()
 					w.timeBucketLock.Lock()
 					taskExecs = w.timeBucket[tq]
+					delete(w.timeBucket, tq)
+					// todo: unit test maxxing
 				}()
 
 				select {
