@@ -459,6 +459,8 @@ func (q *httpAPI) tailLogFiltered(
 ) {
 	queueID := r.URL.Query().Get("queue_id")
 	taskID := r.URL.Query().Get("task_id")
+
+	// TODO: log management
 	// task, err := q.worker.teStorageV2.GetByID(r.Context(), q.namespace, queueID, taskID)
 	// if err != nil {
 	// 	writeJSON(w, http.StatusBadRequest, map[string]string{
@@ -493,6 +495,10 @@ func (q *httpAPI) tailLogFiltered(
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	// so that the client knew server is up (before receiving any message)
+	w.Write([]byte{'\n'})
+	flusher.Flush()
 
 	reader := queueState.logBuf.BlockingReader()
 
@@ -567,6 +573,8 @@ func (q *httpAPI) tailLogFiltered(
 			continue
 		}
 
+		// todo: signal to close the stream
+
 		w.Write(line)
 		w.Write([]byte{'\n'})
 		flusher.Flush()
@@ -607,6 +615,10 @@ func (q *httpAPI) tailLogAll(
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	// so that the client knew server is up (before receiving any message)
+	w.Write([]byte{'\n'})
+	flusher.Flush()
 
 	reader := queueState.logBuf.BlockingReader()
 	reader.Reset()

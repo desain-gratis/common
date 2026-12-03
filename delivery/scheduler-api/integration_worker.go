@@ -124,6 +124,13 @@ func (w *worker) loadPendingTask(ctx context.Context, t0 time.Time, init bool) {
 
 			pendingTaskCount++
 
+			_log := logger(ctx).With("task_id", task.Id).
+				With("queue", task.QueueID).
+				With("ns", task.Ns).
+				With("status", task.Status).
+				With("event", "task-execution-from-db")
+			ctx := withLog(ctx, _log)
+
 			// Process task.
 			w.loadTaskExec(ctx, task)
 
@@ -195,12 +202,23 @@ func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 				switch evt := msg.(type) {
 				case statemachine.EventTaskExecutionUpdated:
 
-					// todo: refactor
+					// if it's not assigned
+					if evt.AssignmentState == nil {
+						continue
+					}
+
+					// if it's not our task
+					if evt.AssignmentState.AssignedTo != w.id {
+						continue
+					}
+
+					// only log what is assigned to this worker
+					// we can just query the state machine if we want to look it all
+
 					_log := logger(ctx).With("task_id", evt.Id).
 						With("queue", evt.QueueID).
 						With("ns", evt.Ns).
 						With("status", evt.Status).
-						With("agn_status", evt.AssignmentStatus).
 						With("event", "task-execution-updated")
 
 					if evt.RecurringTaskID != nil {
@@ -230,16 +248,6 @@ func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 
 					// if it's not pending
 					if evt.Status != entity.ExecutionStatusPending && evt.Status != entity.ExecutionStatusInterrupted {
-						continue
-					}
-
-					// if it's not assigned
-					if evt.AssignmentState == nil {
-						continue
-					}
-
-					// if it's not our task
-					if evt.AssignmentState.AssignedTo != w.id {
 						continue
 					}
 
