@@ -205,6 +205,8 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 
 					err := ls.triggerGenerate(ctx, task, t)
 					if err != nil {
+						// todo: maybe handle retries based on error
+						//investigate on how to handle time-out
 						logger(ctx).Error("leader: err creating scheduled task execution instances", slog.String("err", err.Error()))
 					}
 				})

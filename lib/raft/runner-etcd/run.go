@@ -104,6 +104,8 @@ func (rc *RaftWrapper) Start(leaderListener dgraft.LeaderListener) error {
 		raftNode = raft.StartNode(c, rpeers)
 	}
 
+	log.Printf("raftwrapper: node status = %v", raftNode.Status().String())
+
 	transport := &rafthttp.Transport{
 		Logger:      nil, // avoid spam err; can turn on later
 		ID:          types.ID(rc.id),

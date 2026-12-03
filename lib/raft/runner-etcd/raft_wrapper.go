@@ -137,6 +137,7 @@ func (rc *RaftWrapper) Propose(ctx context.Context, value any) (any, error) {
 
 	var result *dgraft.ResultV2
 
+	// TODO: bad, refactor
 	wg := &sync.WaitGroup{}
 	wg.Add(1)
 	go func() {
@@ -157,6 +158,7 @@ func (rc *RaftWrapper) Propose(ctx context.Context, value any) (any, error) {
 
 	err = rc.node.Propose(ctx, wrappedPayload)
 	if err != nil {
+		// dump node status to investigate, etc.
 		return nil, err
 	}
 
@@ -257,24 +259,39 @@ func (rc *RaftWrapper) serveRaft(ctx context.Context) {
 				if !raft.IsEmptySnap(rd.Snapshot) {
 					// Save snapshot from raft (not from our initialization code) to disk immediately.
 					// meaning: Save it inside the WAL that we have a 'snapshot entry' not necessary a full Database backup.
-					rc.saveSnapshotToDisk(rd.Snapshot)
+					err := rc.saveSnapshotToDisk(rd.Snapshot)
+					if err != nil {
+						log.Fatalf("ready: 1. got snapshot message, failed to saveSnapshotToDisk: %v", err)
+					}
 				}
+
 				var hs *raftpb.HardState
 				if !raft.IsEmptyHardState(rd.HardState) {
 					hs = rd.HardState
 				}
-				rc.wal.Save(hs, rd.Entries)
+
+				err := rc.wal.Save(hs, rd.Entries)
+				if err != nil {
+					log.Fatalf("ready: 2. failed to write entries to WAL: %v", err)
+				}
 
 				// 2. LOAD TO STORAGE (TO MEMORY; since it's using the inmemory implementation)
 				if !raft.IsEmptySnap(rd.Snapshot) {
 					// Load the snapshot to the application
-					rc.raftStorage.ApplySnapshot(rd.Snapshot)
+					err := rc.raftStorage.ApplySnapshot(rd.Snapshot)
+					if err != nil {
+						log.Fatalf("ready: 3. failed to load received snapshot in to raftStorage: %v", err)
+					}
 
 					// kv must be un sync w. snapshot in me storage
 					rc.loadSnapshot(rd.Snapshot)
 				}
+
 				// 2a. Load entries (to memory as well)
-				rc.raftStorage.Append(rd.Entries) // entries
+				err = rc.raftStorage.Append(rd.Entries) // entries
+				if err != nil {
+					log.Fatalf("ready: 4. failed to append entries: %v", err)
+				}
 
 				// 3. SEND
 				rc.transport.Send(rc.updateMsgSnap(rd.Messages))
@@ -285,7 +302,8 @@ func (rc *RaftWrapper) serveRaft(ctx context.Context) {
 				// 4. APPLY
 				applyDoneC, ok := rc.publishEntries(rc.entriesToApply(rd.CommittedEntries))
 				if !ok {
-					rc.stop(ctx)
+					// rc.stop(ctx)
+					log.Fatal("ready: 5. failed to publish/apply entries")
 					return
 				}
 
@@ -353,7 +371,12 @@ func (rc *RaftWrapper) detectLeadershipChange(lt *leaderTracker, rd *raft.Ready)
 			if e.GetTerm() == lt.term {
 				lt.firedTerm = lt.term
 				lt.lctx, lt.lcancel = context.WithCancel(context.Background())
-				rc.leaderC <- &leaderChange{Ctx: lt.lctx, Term: lt.term, LeaderID: rc.id}
+
+				select {
+				case rc.leaderC <- &leaderChange{Ctx: lt.lctx, Term: lt.term, LeaderID: rc.id}:
+				case <-rc.stopc:
+					return
+				}
 				break
 			}
 		}
@@ -461,9 +484,10 @@ func (rc *RaftWrapper) loadSnapshot(snapshotToSave *raftpb.Snapshot) {
 	}
 
 	if snapshotToSave.Metadata.GetIndex() <= rc.appliedIndex {
-		log.Fatalf("snapshot index [%d] should > progress.appliedIndex [%d]", snapshotToSave.Metadata.GetIndex(), rc.appliedIndex)
+		log.Fatalf("ready: snapshot index [%d] should > progress.appliedIndex [%d]", snapshotToSave.Metadata.GetIndex(), rc.appliedIndex)
 	}
 
+	log.Printf("ready: snapshot loaded")
 	// IMPORTANT: this one need to be implemented since can load the snapshot from DISK.
 	rc.commitC <- nil // trigger kvstore to load snapshot
 
