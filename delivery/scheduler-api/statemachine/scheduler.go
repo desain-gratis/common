@@ -246,6 +246,7 @@ func ValidateUpdate(before, after *entity.TaskExecution) error {
 		switch after.Status {
 		case entity.ExecutionStatusCancelled,
 			entity.ExecutionStatusInterrupted,
+			entity.ExecutionStatusInProgress, // there will be additional in-progress validation (can only done by same worker)
 			entity.ExecutionStatusTimeout,
 			entity.ExecutionStatusFailed,
 			entity.ExecutionStatusSucceed:
