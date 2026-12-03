@@ -221,7 +221,9 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 }
 
 func ValidateInProgress(proposer uint64, before, after *entity.TaskExecution) error {
-	if after.Status != entity.ExecutionStatusInProgress {
+	// validation specific for this two state
+	if after.Status != entity.ExecutionStatusInProgress &&
+		after.Status != entity.ExecutionStatusInterrupted {
 		return nil
 	}
 
@@ -257,9 +259,13 @@ func ValidateUpdate(before, after *entity.TaskExecution) error {
 		case entity.ExecutionStatusPending, entity.ExecutionStatusCancelled:
 			return nil
 		}
-	case entity.ExecutionStatusTimeout:
-		fallthrough
 	case entity.ExecutionStatusInterrupted:
+		switch after.Status {
+		case entity.ExecutionStatusCancelled,
+			entity.ExecutionStatusInProgress:
+			return nil
+		}
+	case entity.ExecutionStatusTimeout:
 		fallthrough
 	case entity.ExecutionStatusCancelled:
 		fallthrough
