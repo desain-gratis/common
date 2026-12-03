@@ -461,15 +461,24 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 			),
 		)
 
+		executeAt := time.Until(tq.taskScheduledRunAt)
+
+		// TODO: fine tune (eg maybe grace period etc.)
+		if executeAt <= 0 {
+			go func() {
+				select {
+				case q <- taskExecRuntime:
+					logger(ctx).Info("worker: queued for immediate execution (scheduled in progress / interrupted task)")
+				default:
+					logger(ctx).Warn("worker: failed to queue for immediate execution (scheduled missed/interrupted task)")
+				}
+			}()
+			break
+		}
+
+		// TODO: handle expired time bucket & various edge cases. important
+
 		if newTimeBucket {
-			executeAt := time.Until(tq.taskScheduledRunAt)
-
-			// TODO: fine tune
-			if executeAt < 0 {
-				// immediately executed
-				executeAt = 0
-			}
-
 			time.AfterFunc(executeAt, func() {
 				var taskExecs []*TaskExecutionRuntime
 				func() {
