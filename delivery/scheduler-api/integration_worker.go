@@ -197,10 +197,10 @@ func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 
 					// todo: refactor
 					_log := logger(ctx).With("task_id", evt.Id).
-						With("queue_id", evt.QueueID).
+						With("queue", evt.QueueID).
 						With("ns", evt.Ns).
 						With("status", evt.Status).
-						With("assignment_status", evt.AssignmentStatus).
+						With("agn_status", evt.AssignmentStatus).
 						With("event", "task-execution-updated")
 
 					if evt.RecurringTaskID != nil {
@@ -213,7 +213,7 @@ func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 
 					ctx := withLog(ctx, _log)
 
-					logger(ctx).Info("worker: received task execution update event from the state machine")
+					logger(ctx).Info("worker: received task execution update event")
 
 					cancelled := w.checkCancellation(ctx, evt)
 					if cancelled {
@@ -388,14 +388,14 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 	if !queueFound {
 		// todo: queue validation should happens at creation
 		// and additional handling..
-		logger(ctx).Error("worker: queue not found. ignoring task.")
+		logger(ctx).Error("worker: queue not found, ignoring task")
 		return
 	}
 
 	select {
 	case <-w.drain:
 		// draining the worker of any new task
-		logger(ctx).Error("worker: worker is closing. ignoring task.")
+		logger(ctx).Error("worker: worker is closing, ignoring task")
 		return
 	default:
 	}
@@ -421,7 +421,7 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 			case q <- taskExecRuntime:
 				logger(ctx).Info("worker: queued for immediate execution")
 			default:
-				logger(ctx).Warn("failed to queue for immediate execution, will schedule for later")
+				logger(ctx).Warn("worker: failed to queue for immediate execution")
 			}
 		}()
 
@@ -448,7 +448,7 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 
 		logger(ctx).Info(
 			fmt.Sprintf(
-				"queued scheduled task execution at %v",
+				"worker: queued scheduled task execution at %v",
 				taskExec.ScheduledRunAt.In(taskExec.UserTime.Location()),
 			),
 		)
@@ -457,8 +457,7 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 			executeAt := time.Until(tq.taskScheduledRunAt)
 
 			// TODO: fine tune
-			// still execute if it's within asignment grace period
-			if executeAt < 0 && executeAt.Abs() < gracePeriod {
+			if executeAt < 0 {
 				// immediately executed
 				executeAt = 0
 			}

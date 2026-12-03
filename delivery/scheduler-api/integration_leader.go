@@ -118,32 +118,32 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 	}
 
 	defer func() {
-		logger(ctx).Info("leader: leader: resigning from leader")
+		logger(ctx).Info("leader: resigning from leader")
 	}()
 
 	for {
 		select {
 		case <-ctx.Done():
 			err := ctx.Err()
-			logger(ctx).Error("leader: leader: context finished", slog.String("err", err.Error()))
+			logger(ctx).Error("leader: context finished", slog.String("err", err.Error()))
 			return
 
 		case t := <-ls.ticker.C:
 			if ctx.Err() != nil {
 				err := ctx.Err()
-				logger(ctx).Error("leader: leader: context finished (in ticker)", slog.String("err", err.Error()))
+				logger(ctx).Error("leader: context finished (in ticker)", slog.String("err", err.Error()))
 				return
 			}
 
 			// check tasks that has empty assignment / unhealthy node
 			err := ls.periodicCheck(ctx, t)
 			if err != nil {
-				logger(ctx).Error("leader: leader: error during periodic check", slog.String("err", err.Error()))
+				logger(ctx).Error("leader: error during periodic check", slog.String("err", err.Error()))
 			}
 
 		case msg := <-ls.subscription.Listen():
 			if ctx.Err() != nil {
-				logger(ctx).Info("leader: leader: context finished (in event)")
+				logger(ctx).Info("leader: context finished (in event)")
 				return
 			}
 
@@ -158,18 +158,18 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 					With("event", "recurring-task-created")
 				ctx := withLog(ctx, log)
 
-				logger(ctx).Info("leader: leader: received recurring task created event ")
+				logger(ctx).Info("leader: received recurring task created event")
 				task := getTask(evt)
 				if task == nil {
 					// TODO: error inside the raft app, can check which causes empty event
-					logger(ctx).Error("leader: leader: nil task")
+					logger(ctx).Error("leader: nil task")
 					continue
 				}
 
-				logger(ctx).Info("leader: leader: a new recurring task has come. Triggering generate.")
+				logger(ctx).Info("leader: a new recurring task has come, triggering generate")
 				err = ls.triggerGenerate(ctx, task, t)
 				if err != nil {
-					logger(ctx).Error("leader: leader: failed to trigger generate", slog.String("err", err.Error()))
+					logger(ctx).Error("leader: failed to trigger generate", slog.String("err", err.Error()))
 					continue
 				}
 
@@ -181,11 +181,11 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 					With("event", "recurring-task-generated")
 				ctx := withLog(ctx, log)
 
-				logger(ctx).Info("leader: leader: received recurring task generated event")
+				logger(ctx).Info("leader: received recurring task generated event")
 				task := getTask(evt)
 				if task == nil {
 					// TODO: error inside the raft app, can check which causes empty event
-					logger(ctx).Error("leader: leader: nil task")
+					logger(ctx).Error("leader: nil task")
 					continue
 				}
 
@@ -201,11 +201,11 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 
 				time.AfterFunc(time.Until(nextGenerate), func() {
 					t := time.Now()
-					logger(ctx).Info("leader: leader: regenerating recurring task")
+					logger(ctx).Info("leader: regenerating recurring task")
 
 					err := ls.triggerGenerate(ctx, task, t)
 					if err != nil {
-						logger(ctx).Error("leader: leader: err creating scheduled task execution instances", slog.String("err", err.Error()))
+						logger(ctx).Error("leader: err creating scheduled task execution instances", slog.String("err", err.Error()))
 					}
 				})
 
@@ -233,10 +233,10 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 					With("event", "worker-available")
 				ctx := withLog(ctx, log)
 
-				logger(ctx).Info("leader: leader: received worker available event")
+				logger(ctx).Info("leader: received worker available event")
 				err := ls.periodicCheck(ctx, t)
 				if err != nil {
-					logger(ctx).Error("leader: leader: error during periodic check (worker available)", slog.String("err", err.Error()))
+					logger(ctx).Error("leader: error during periodic check (worker available)", slog.String("err", err.Error()))
 					continue
 				}
 			default:
@@ -459,7 +459,7 @@ func (ls *leader) assignPendingTask(ctx context.Context, anyHealthyUID uint64, t
 	taskExec.AssignmentState.AssignmentCount++
 	taskExec.AssignmentStatus = entity.AssignmentStatusAssigned
 
-	// embed worker data
+	// embed worker data (todo: might remove since worker API is live)
 	func() {
 		lu, err := url.Parse(w.LogUrl)
 		if err != nil {
@@ -477,7 +477,8 @@ func (ls *leader) assignPendingTask(ctx context.Context, anyHealthyUID uint64, t
 	result, err := ls.client.Propose(ctx, statemachine.UpdateTaskExecution(taskExec))
 	if err != nil {
 		// determien error, maybe panic or maybe just fail
-		logger(ctx).Info("leader: failed to (re)assign work: %v", err)
+		logger(ctx).Error("leader: failed to (re)assign work", slog.String("err", err.Error()))
+		return
 	}
 
 	_ = result

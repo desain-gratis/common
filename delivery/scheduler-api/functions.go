@@ -2,6 +2,7 @@ package schedulerapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -82,8 +83,12 @@ func taskFunctionHarness(ctx context.Context, fn Executor, log *slog.Logger, cli
 		log.Info(fmt.Sprintf("worker: updating task execution, from %v to %v", fromStatus, entity.ExecutionStatusInProgress))
 
 		// update before
-		err := client.ProposeAsync(ctx, statemachine.UpdateTaskExecution(taskExec.TaskExecution))
+		_, err := client.Propose(ctx, statemachine.UpdateTaskExecution(taskExec.TaskExecution))
 		if err != nil {
+			if errors.Is(err, statemachine.ErrInvalidOperation) {
+				log.Warn("worker: task has been re-assigned, will not execute", slog.String("err", err.Error()))
+				return
+			}
 			log.Error("worker: failed to update task execution", slog.String("err", err.Error()))
 			return
 		}

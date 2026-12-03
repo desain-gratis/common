@@ -345,7 +345,7 @@ func initLog(logDir string) (*ringbuf.Writer, *slog.Logger, error) {
 		Filename: logDir + "/scheduler.log", // todo: worker log path handling
 	}
 
-	logger := slog.New(slog.NewTextHandler(logBuf, nil))
+	logger := slog.New(slog.NewJSONHandler(logBuf, nil))
 
 	// File writer of the ring buffer
 	go func() {

@@ -25,6 +25,10 @@ const (
 
 const maxScheduledInstancePerTask = 100
 
+var (
+	ErrInvalidOperation = errors.New("invalid operation")
+)
+
 var _ raft.ApplicationV2 = (*RaftStorage)(nil)
 var _ raft.ApplicationV2WithSnapshot = (*RaftStorage)(nil)
 
@@ -139,6 +143,11 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 			return nil, err
 		}
 
+		err = ValidateInProgress(entry.SourceNodeID, getData, t)
+		if err != nil {
+			return nil, err
+		}
+
 		result, err := m.taskExecutionUsecaseV2.Post(ctx, t, metadata{EventID: entry.Index})
 		if err != nil {
 			return nil, err
@@ -211,6 +220,18 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 	}
 }
 
+func ValidateInProgress(proposer uint64, before, after *entity.TaskExecution) error {
+	if after.Status != entity.ExecutionStatusInProgress {
+		return nil
+	}
+
+	if proposer == before.AssignmentState.AssignedTo {
+		return nil
+	}
+
+	return fmt.Errorf("%w: only the assigned worker can move state to %v", ErrInvalidOperation, entity.ExecutionStatusInProgress)
+}
+
 func ValidateUpdate(before, after *entity.TaskExecution) error {
 	switch before.Status {
 	case entity.ExecutionStatusPending:
@@ -246,10 +267,11 @@ func ValidateUpdate(before, after *entity.TaskExecution) error {
 	case entity.ExecutionStatusSucceed:
 		// if you want to run again,
 		// you need to create new (immediate) task execution, mentioning this as it's parent
-		return fmt.Errorf("task already in terminal state %v", before.Status)
+		// TODO: allow update via retry mechanism (eg.  by creating another taskk, etc.)
+		return fmt.Errorf("%w: task already in terminal state %v", ErrInvalidOperation, before.Status)
 	}
 
-	return fmt.Errorf("task cannot go from %v to %v", before.Status, after.Status)
+	return fmt.Errorf("%w: task cannot go from %v to %v", ErrInvalidOperation, before.Status, after.Status)
 }
 
 func (m *RaftStorage) userCreateTask(ctx context.Context, data CreateRecurringTask, mode string) (any, error) {
