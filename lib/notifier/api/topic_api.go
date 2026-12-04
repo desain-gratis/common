@@ -132,13 +132,12 @@ func (a *Api) Websocket(appCtx context.Context, originPatterns []string, filterF
 			log.Error().Msgf("error create subscription %v", err)
 			return
 		}
+		defer subscription.Close()
 
 		subscription.Start()
 
 		// Reader goroutine, detect client connection close as well.
 		go func() {
-			defer subscription.Close()
-
 			for {
 				_, _, err := c.Read(appCtx)
 				if websocket.CloseStatus(err) > 0 {
@@ -174,22 +173,32 @@ func (a *Api) Websocket(appCtx context.Context, originPatterns []string, filterF
 		}
 
 		// listen to the subscription until it's closed
-		for anymsg := range subscription.Listen() {
 
-			for _, f := range transform {
-				anymsg = f(anymsg)
-			}
+	OUTER:
+		for {
+			select {
+			case <-appCtx.Done():
+				// if application is closing, write to client (best effort)
+				// and close the subscriber
+				break OUTER
 
-			err = publishTextToWebsocket(appCtx, c, anymsg)
-			if err != nil && websocket.CloseStatus(err) == -1 {
-				if appCtx.Err() != nil {
-					break
+			case anymsg := <-subscription.Listen():
+				for _, f := range transform {
+					anymsg = f(anymsg)
 				}
-				// log.Warn().Msgf("err listen to notifier event: %v %v", err, string(data))
-				break
+
+				err = publishTextToWebsocket(appCtx, c, anymsg)
+				if err != nil && websocket.CloseStatus(err) == -1 {
+					if appCtx.Err() != nil {
+						break
+					}
+					// log.Warn().Msgf("err listen to notifier event: %v %v", err, string(data))
+					return
+				}
 			}
 		}
 
+		// clean up and bye-bye (in case of application closed)
 		err = publishTextToWebsocket(appCtx, c, map[string]string{"message": "bye bye"}) // todo:..
 		if err != nil && websocket.CloseStatus(err) == -1 {
 			if errors.Is(err, context.Canceled) {
