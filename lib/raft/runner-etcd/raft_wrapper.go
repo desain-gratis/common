@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/desain-gratis/common/lib/notifier"
@@ -105,7 +104,7 @@ func (rc *RaftWrapper) Propose(ctx context.Context, value any) (any, error) {
 		return nil, fmt.Errorf("empty raft instance")
 	}
 
-	sub, err := rc.ApplyTopic.Subscribe(ctx, impl.NewStandardSubscriber(func(a any) bool {
+	sub, err := rc.ApplyTopic.Subscribe(impl.NewStandardSubscriber(func(a any) bool {
 		// filter out other message
 		msg, ok := a.(*dgraft.ResultV2)
 		return !ok || msg.SubscriptionID != subID
@@ -113,6 +112,7 @@ func (rc *RaftWrapper) Propose(ctx context.Context, value any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer sub.Close()
 
 	reqPayload, err := json.Marshal(value)
 	if err != nil {
@@ -137,21 +137,6 @@ func (rc *RaftWrapper) Propose(ctx context.Context, value any) (any, error) {
 
 	var result *dgraft.ResultV2
 
-	// TODO: bad, refactor
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-
-		msg := <-sub.Listen()
-
-		r, ok := msg.(*dgraft.ResultV2)
-		if !ok {
-			return
-		}
-		result = r
-	}()
-
 	if rc.node == nil {
 		return nil, err
 	}
@@ -162,7 +147,15 @@ func (rc *RaftWrapper) Propose(ctx context.Context, value any) (any, error) {
 		return nil, err
 	}
 
-	wg.Wait()
+	msg := <-sub.Listen()
+
+	r, ok := msg.(*dgraft.ResultV2)
+	if !ok {
+		return nil, fmt.Errorf("not a dgraft.ResultV2")
+	}
+
+	result = r
+
 	if result == nil && ctx.Err() != nil {
 		return result, ctx.Err()
 	}
