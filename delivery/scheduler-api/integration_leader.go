@@ -117,29 +117,12 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 		})
 	}
 
-	defer func() {
-		<-ctx.Done()
-
-		logger(ctx).Info("leader: resigning from leader")
-		err := ctx.Err()
-		logger(ctx).Info("leader: context finished, closing subscription", slog.Any("err", err))
-
-		// close the subscription
-		// todo: maybe there is better API later~
-		err = ls.subscription.Close()
-		if err != nil {
-			logger(ctx).Info("leader: error cosing subscription", slog.Any("err", err))
-			log.Fatal(err)
-		}
-	}()
-
 	for {
 		select {
-		// removing ctx.Done making sure the subscription loop still happens
-		// and no blocked message is coming (properly drains)
-		// TODO: better API in notifier lib
-		case <-ls.subscription.Done():
-			return
+		case <-ctx.Done():
+			// no longer the leader (triggered from raft state machine)
+			logger(ctx).Info("leader: resigning from leader", slog.Any("err", ctx.Err()))
+			return // defer closes the subscription (outside of Handler, todo: refactor to make it easy to read)
 
 		case t := <-ls.ticker.C:
 			if ctx.Err() != nil {
