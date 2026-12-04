@@ -1,7 +1,6 @@
 package impl
 
 import (
-	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -37,7 +36,7 @@ func NoOp(a any) bool {
 // Need to find a way to make sure this one have TOPIC!!
 // maybe add param or receiver later...
 func NewStandardSubscriber(filterOutFn func(any) bool) notifier.CreateSubscription {
-	return func(ctx context.Context, id string) notifier.Subscription {
+	return func(id string) notifier.Subscription {
 		c := &standardSubscriber{
 			id:        id,
 			listenCh:  make(chan any, listenQueueSize),
@@ -53,18 +52,10 @@ func NewStandardSubscriber(filterOutFn func(any) bool) notifier.CreateSubscripti
 
 		// main listener
 		go func() {
-			defer func() {
-				close(c.listenCh)
-			}()
+			defer close(c.listenCh)
 
 			for {
 				select {
-				case <-ctx.Done():
-					// the client context is done
-					// TODO: analyze again.
-					c.Close()
-					return
-
 				case <-c.done:
 					// the subscription itself is closed
 					return

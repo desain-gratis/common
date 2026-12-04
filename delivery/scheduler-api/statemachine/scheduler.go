@@ -82,7 +82,6 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 	case Command_Subscribe:
 		// Subscribe to raft events in the RaftStorage
 		subs, err := m.topic.Subscribe(
-			context.Background(),
 			notifier_impl.NewStandardSubscriber(nil),
 		)
 		if err != nil {

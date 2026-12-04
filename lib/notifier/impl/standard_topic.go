@@ -41,14 +41,10 @@ func getKey(uid uint64) string {
 }
 
 // TODO: maybe add appCtx as well
-func (s *standardTopic) Subscribe(ctx context.Context, csf notifier.CreateSubscription) (notifier.Subscription, error) {
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-
+func (s *standardTopic) Subscribe(csf notifier.CreateSubscription) (notifier.Subscription, error) {
 	id := rand.Uint64()
 
-	subs := csf(ctx, getKey(id))
+	subs := csf(getKey(id))
 
 	s.lock.Lock()
 	s.listener[id] = subs
