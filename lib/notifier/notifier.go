@@ -28,6 +28,8 @@ type Subscription interface {
 	Publish(message any) error
 
 	Close() error
+
+	Done() <-chan struct{}
 }
 
 type Listener interface {

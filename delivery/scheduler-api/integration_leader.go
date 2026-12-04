@@ -79,7 +79,7 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 				time.Sleep(1 * time.Second)
 				continue
 			}
-			logger(ctx).Error("leader: failed to do initial periodic check", slog.String("err", err.Error()))
+			logger(ctx).Error("leader: failed to do initial periodic check", slog.Any("err", err))
 			return
 		}
 
@@ -111,34 +111,47 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 			logger(ctx).Info("leader: triggering task executions re-generate")
 			err := ls.triggerGenerate(ctx, task, t)
 			if err != nil {
-				logger(ctx).Error("leader: err task execution re-generate", slog.String("err", err.Error()))
+				logger(ctx).Error("leader: err task execution re-generate", slog.Any("err", err))
 				return
 			}
 		})
 	}
 
 	defer func() {
+		<-ctx.Done()
+
 		logger(ctx).Info("leader: resigning from leader")
+		err := ctx.Err()
+		logger(ctx).Info("leader: context finished, closing subscription", slog.Any("err", err))
+
+		// close the subscription
+		// todo: maybe there is better API later~
+		err = ls.subscription.Close()
+		if err != nil {
+			logger(ctx).Info("leader: error cosing subscription", slog.Any("err", err))
+			log.Fatal(err)
+		}
 	}()
 
 	for {
 		select {
-		case <-ctx.Done():
-			err := ctx.Err()
-			logger(ctx).Error("leader: context finished", slog.String("err", err.Error()))
+		// removing ctx.Done making sure the subscription loop still happens
+		// and no blocked message is coming (properly drains)
+		// TODO: better API in notifier lib
+		case <-ls.subscription.Done():
 			return
 
 		case t := <-ls.ticker.C:
 			if ctx.Err() != nil {
 				err := ctx.Err()
-				logger(ctx).Error("leader: context finished (in ticker)", slog.String("err", err.Error()))
+				logger(ctx).Error("leader: context finished (in ticker)", slog.Any("err", err))
 				return
 			}
 
 			// check tasks that has empty assignment / unhealthy node
 			err := ls.periodicCheck(ctx, t)
 			if err != nil {
-				logger(ctx).Error("leader: error during periodic check", slog.String("err", err.Error()))
+				logger(ctx).Error("leader: error during periodic check", slog.Any("err", err))
 			}
 
 		case msg := <-ls.subscription.Listen():
@@ -169,7 +182,7 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 				logger(ctx).Info("leader: a new recurring task has come, triggering generate")
 				err = ls.triggerGenerate(ctx, task, t)
 				if err != nil {
-					logger(ctx).Error("leader: failed to trigger generate", slog.String("err", err.Error()))
+					logger(ctx).Error("leader: failed to trigger generate", slog.Any("err", err))
 					continue
 				}
 
@@ -207,7 +220,7 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 					if err != nil {
 						// todo: maybe handle retries based on error
 						//investigate on how to handle time-out
-						logger(ctx).Error("leader: err creating scheduled task execution instances", slog.String("err", err.Error()))
+						logger(ctx).Error("leader: err creating scheduled task execution instances", slog.Any("err", err))
 					}
 				})
 
@@ -238,7 +251,7 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 				logger(ctx).Info("leader: received worker available event")
 				err := ls.periodicCheck(ctx, t)
 				if err != nil {
-					logger(ctx).Error("leader: error during periodic check (worker available)", slog.String("err", err.Error()))
+					logger(ctx).Error("leader: error during periodic check (worker available)", slog.Any("err", err))
 					continue
 				}
 			default:
@@ -479,7 +492,7 @@ func (ls *leader) assignPendingTask(ctx context.Context, anyHealthyUID uint64, t
 	result, err := ls.client.Propose(ctx, statemachine.UpdateTaskExecution(taskExec))
 	if err != nil {
 		// determien error, maybe panic or maybe just fail
-		logger(ctx).Error("leader: failed to (re)assign work", slog.String("err", err.Error()))
+		logger(ctx).Error("leader: failed to (re)assign work", slog.Any("err", err))
 		return
 	}
 

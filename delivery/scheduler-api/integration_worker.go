@@ -174,29 +174,40 @@ func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 
 	poll := time.NewTicker(5 * time.Second)
 
+	// TODO: better API design later
+	go func() {
+		<-ctx.Done()
+
+		err := ctx.Err()
+		logger(ctx).Info("worker: context finished", slog.Any("err", err))
+
+		err = subscriber.Close()
+		if err != nil {
+			logger(ctx).Error("worker: error closing subscriber", slog.Any("err", err))
+		}
+	}()
+
 	logger(ctx).Info("worker: starting the worker main goroutine")
 	go func() {
 		defer logger(ctx).Info("worker: stopped the worker main goroutine")
-		defer subscriber.Close()
 
 		defer poll.Stop()
 
 		for {
 			select {
-			case <-ctx.Done():
-				err := ctx.Err()
-				logger(ctx).Error("worker: context finished", slog.String("err", err.Error()))
+			case <-subscriber.Done():
 				return
+
 			case t := <-poll.C:
 				if ctx.Err() != nil {
-					logger(ctx).Error("worker: context finished (poll)", slog.String("err", err.Error()))
+					logger(ctx).Error("worker: context finished (poll)", slog.Any("err", err))
 					return
 				}
 
 				w.loadPendingTask(ctx, t, false)
 			case msg := <-subscriber.Listen():
 				if ctx.Err() != nil {
-					logger(ctx).Error("worker: context finished (listen)", slog.String("err", err.Error()))
+					logger(ctx).Error("worker: context finished (listen)", slog.Any("err", err))
 					return
 				}
 

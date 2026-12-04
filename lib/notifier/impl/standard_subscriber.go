@@ -60,10 +60,13 @@ func NewStandardSubscriber(filterOutFn func(any) bool) notifier.CreateSubscripti
 			for {
 				select {
 				case <-ctx.Done():
+					// the client context is done
+					// TODO: analyze again.
 					c.Close()
 					return
 
 				case <-c.done:
+					// the subscription itself is closed
 					return
 
 				case msg := <-c.receiveCh:
@@ -116,4 +119,9 @@ func (c *standardSubscriber) Close() error {
 		close(c.done)
 	})
 	return nil
+}
+
+func (c *standardSubscriber) Done() <-chan struct{} {
+	// for topic to listen to, to know that it should stop forwarding message to this subscriber
+	return c.done
 }

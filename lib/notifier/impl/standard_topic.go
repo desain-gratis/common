@@ -55,7 +55,10 @@ func (s *standardTopic) Subscribe(ctx context.Context, csf notifier.CreateSubscr
 	s.lock.Unlock()
 
 	go func(id uint64) {
-		<-ctx.Done()
+		// the subscription closed explicitly.
+		// for context, let each subscriber implementation handle it.
+		// TODO: evaluate, analyze, whose responsibility is the context management
+		<-subs.Done()
 
 		s.lock.Lock()
 		delete(s.listener, id)
