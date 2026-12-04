@@ -67,25 +67,28 @@ func (a *Api) TailTransform(filterFunc func(msg any) bool, transform ...func(any
 
 		subs.Start()
 
-		go func() {
-			// should drain naturally
-			for msg := range subs.Listen() {
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+
+			case msg, ok := <-subs.Listen():
+				if !ok {
+					return
+				}
+
 				for _, f := range transform {
 					msg = f(msg)
 				}
 
 				payload, _ := json.Marshal(msg)
-				_, err := fmt.Fprintf(w, "%v\n", string(payload))
-				if err != nil {
+				if _, err := fmt.Fprintf(w, "%s\n", payload); err != nil {
 					return
 				}
 
-				flusher.Flush() // can use ticker to flush every x millis...
+				flusher.Flush()
 			}
-		}()
-
-		// wait for client to close the connection
-		<-r.Context().Done()
+		}
 	}
 }
 
