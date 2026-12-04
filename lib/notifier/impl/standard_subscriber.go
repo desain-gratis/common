@@ -3,6 +3,7 @@ package impl
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 
 	"github.com/desain-gratis/common/lib/notifier"
@@ -25,6 +26,7 @@ type standardSubscriber struct {
 	listenCh  chan any
 	receiveCh chan any
 	done      chan struct{}
+	closeOnce sync.Once
 }
 
 func NoOp(a any) bool {
@@ -59,6 +61,9 @@ func NewStandardSubscriber(filterOutFn func(any) bool) notifier.CreateSubscripti
 				select {
 				case <-ctx.Done():
 					c.Close()
+					return
+
+				case <-c.done:
 					return
 
 				case msg := <-c.receiveCh:
@@ -107,10 +112,8 @@ func (c *standardSubscriber) Publish(msg any) error {
 }
 
 func (c *standardSubscriber) Close() error {
-	select {
-	case <-c.done:
-	default:
+	c.closeOnce.Do(func() {
 		close(c.done)
-	}
+	})
 	return nil
 }
