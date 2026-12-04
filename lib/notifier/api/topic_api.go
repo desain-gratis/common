@@ -58,11 +58,12 @@ func (a *Api) TailTransform(filterFunc func(msg any) bool, transform ...func(any
 			return
 		}
 
-		subs, err := a.topic.Subscribe(r.Context(), impl.NewStandardSubscriber(filterFunc))
+		subs, err := a.topic.Subscribe(impl.NewStandardSubscriber(filterFunc))
 		if err != nil {
 			http.Error(w, "failed to subscribe to topic", http.StatusInternalServerError)
 			return
 		}
+		defer subs.Close()
 
 		subs.Start()
 
@@ -108,8 +109,6 @@ func (a *Api) Websocket(appCtx context.Context, originPatterns []string, filterF
 	// TODO: later you can create your own hander;
 	// this one is just for convenience
 	return func(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
-		ctx := r.Context()
-
 		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 			OriginPatterns: originPatterns,
 		})
@@ -119,17 +118,20 @@ func (a *Api) Websocket(appCtx context.Context, originPatterns []string, filterF
 		}
 		defer c.Close(websocket.StatusNormalClosure, "super duper X")
 
-		lctx, lcancel := context.WithCancel(ctx)
-		pctx, pcancel := context.WithCancel(context.Background())
+		subscription, err := a.topic.Subscribe(impl.NewStandardSubscriber(filterFunc))
+		if err != nil {
+			log.Error().Msgf("error create subscription %v", err)
+			return
+		}
+
+		subscription.Start()
 
 		// Reader goroutine, detect client connection close as well.
 		go func() {
-			// close both listener & publisher ctx if client is the one closing
-			defer lcancel()
-			defer pcancel()
+			defer subscription.Close()
 
 			for {
-				_, _, err := c.Read(pctx)
+				_, _, err := c.Read(appCtx)
 				if websocket.CloseStatus(err) > 0 {
 					return
 				}
@@ -158,57 +160,28 @@ func (a *Api) Websocket(appCtx context.Context, originPatterns []string, filterF
 
 		// simple protection (to state machine) against quick open-close connection
 		time.Sleep(100 * time.Millisecond)
-		if pctx.Err() != nil || lctx.Err() != nil {
+		if appCtx.Err() != nil {
 			return
 		}
 
-		// subscribe until server closed / client closed
-		subscribeCtx, cancelSubscribe := context.WithCancelCause(context.Background())
-
-		// merge context
-		go func() {
-			select {
-			case <-lctx.Done():
-				cancelSubscribe(errors.New("server closed"))
-			case <-pctx.Done():
-				cancelSubscribe(errors.New("client closed"))
-			case <-appCtx.Done():
-				cancelSubscribe(errors.New("server closed")) // todo: unify
-			}
-		}()
-
-		subscription, err := a.topic.Subscribe(subscribeCtx, impl.NewStandardSubscriber(filterFunc))
-		if err != nil {
-			return
-		}
-
-		subscription.Start()
-
+		// listen to the subscription until it's closed
 		for anymsg := range subscription.Listen() {
-			if pctx.Err() != nil {
-				break
-			}
 
 			for _, f := range transform {
 				anymsg = f(anymsg)
 			}
 
-			err = publishTextToWebsocket(pctx, c, anymsg)
+			err = publishTextToWebsocket(appCtx, c, anymsg)
 			if err != nil && websocket.CloseStatus(err) == -1 {
-				if pctx.Err() != nil {
-					return
+				if appCtx.Err() != nil {
+					break
 				}
 				// log.Warn().Msgf("err listen to notifier event: %v %v", err, string(data))
-				return
+				break
 			}
 		}
 
-		// if we cannot publish anymore, return immediately
-		if err := pctx.Err(); err != nil {
-			return
-		}
-
-		err = publishTextToWebsocket(pctx, c, map[string]string{"message": "bye bye"}) // todo:..
+		err = publishTextToWebsocket(appCtx, c, map[string]string{"message": "bye bye"}) // todo:..
 		if err != nil && websocket.CloseStatus(err) == -1 {
 			if errors.Is(err, context.Canceled) {
 				return
