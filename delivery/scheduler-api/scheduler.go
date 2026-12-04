@@ -296,6 +296,8 @@ func (w *replicatedScheduler) OnBecomingRaftLeader(ctx context.Context, term uin
 	t := time.Now()
 	go func(term, leaderID uint64) {
 		defer ticker.Stop()
+		defer subscription.Close()
+
 		ls.Handler(ctx, term, leaderID, t)
 	}(term, leaderID)
 

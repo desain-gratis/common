@@ -177,6 +177,7 @@ func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 	logger(ctx).Info("worker: starting the worker main goroutine")
 	go func() {
 		defer logger(ctx).Info("worker: stopped the worker main goroutine")
+		defer subscriber.Close()
 
 		defer poll.Stop()
 

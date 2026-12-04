@@ -26,6 +26,8 @@ type Subscription interface {
 	// Publish to this single subscription
 	// intended to be called by state machine / app or for debugging purpose
 	Publish(message any) error
+
+	Close() error
 }
 
 type Listener interface {

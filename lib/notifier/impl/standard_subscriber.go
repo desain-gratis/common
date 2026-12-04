@@ -58,7 +58,7 @@ func NewStandardSubscriber(filterOutFn func(any) bool) notifier.CreateSubscripti
 			for {
 				select {
 				case <-ctx.Done():
-					c.close()
+					c.Close()
 					return
 
 				case msg := <-c.receiveCh:
@@ -106,10 +106,11 @@ func (c *standardSubscriber) Publish(msg any) error {
 	}
 }
 
-func (c *standardSubscriber) close() {
+func (c *standardSubscriber) Close() error {
 	select {
 	case <-c.done:
 	default:
 		close(c.done)
 	}
+	return nil
 }
