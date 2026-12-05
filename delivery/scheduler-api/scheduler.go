@@ -252,7 +252,7 @@ func (w *replicatedScheduler) OnBecomingRaftLeader(ctx context.Context, term uin
 
 	ctx = withLog(ctx, _log)
 
-	logger(ctx).Info("becoming leader")
+	logger(ctx).Info("leader: becoming leader")
 
 	ticker := time.NewTicker(5 * time.Second) // todo: maybe separate health tick & task execution tick
 
@@ -265,11 +265,14 @@ func (w *replicatedScheduler) OnBecomingRaftLeader(ctx context.Context, term uin
 	rc := runneretcd.GetRaftWrapper(ctx)
 	client := statemachine.NewClient(rc)
 
+	logger(ctx).Info("leader: subscribing to state machine")
 	subscription, err := client.Subscribe(ctx)
 	if err != nil {
-		logger(ctx).Error("failed to subscribe to state machine event")
+		logger(ctx).Error("leader: failed to subscribe to state machine event")
 		return err
 	}
+
+	logger(ctx).Info("leader: state machine should wait/stop here until I finished preparing")
 
 	ls := leader{
 		worker:     w.worker,

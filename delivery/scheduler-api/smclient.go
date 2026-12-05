@@ -7,6 +7,7 @@ import (
 	"github.com/desain-gratis/common/lib/notifier"
 )
 
+// todo: delete
 var _ StateMachineClient = (*stubSMClient)(nil)
 
 // aka "not-ready" client

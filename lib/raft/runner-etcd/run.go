@@ -142,6 +142,7 @@ func (rc *RaftWrapper) Start(leaderListener dgraft.LeaderListener) error {
 	}()
 
 	ctx = WithRaftWrapper(ctx, rc)
+	ctx = WithID(ctx, rc.id)
 
 	go func() {
 		for commit := range rc.commitC {
@@ -379,7 +380,11 @@ func readEtcdRaftConfig(cfgFile string) (cfg *viper.Viper, err error) {
 	return v, nil
 }
 
-const raftCtxKey = "raft-ctx"
+// tood: typed
+const (
+	raftCtxKey = "raft-ctx"
+	raftIdKey  = "id"
+)
 
 func GetRaftWrapper(ctx context.Context) *RaftWrapper {
 	return ctx.Value(raftCtxKey).(*RaftWrapper)
@@ -387,4 +392,12 @@ func GetRaftWrapper(ctx context.Context) *RaftWrapper {
 
 func WithRaftWrapper(ctx context.Context, rc *RaftWrapper) context.Context {
 	return context.WithValue(ctx, raftCtxKey, rc)
+}
+
+func WithID(ctx context.Context, id uint64) context.Context {
+	return context.WithValue(ctx, raftIdKey, id)
+}
+
+func GetID(ctx context.Context) uint64 {
+	return ctx.Value(raftIdKey).(uint64)
 }

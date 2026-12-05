@@ -39,6 +39,12 @@ type CreateRecurringTask struct {
 	ServerTime time.Time            `json:"server_time"`
 }
 
+type CreateSubscription struct {
+	Node uint64
+
+	// todo: add more field as wanted
+}
+
 type UpdateRecurringTask CreateRecurringTask
 
 type GenerateRecurringTaskExecution struct {

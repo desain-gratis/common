@@ -26,7 +26,7 @@ import (
 
 type httpAPI struct {
 	*worker
-	raftClient StateMachineClient
+	raftClient *statemachine.Client
 	tes        statemachine.TaskExecutionUsecase
 	ctx        context.Context
 	eventsApi  *notifier_api.Api

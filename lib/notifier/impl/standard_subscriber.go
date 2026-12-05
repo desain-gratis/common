@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	listenQueueSize = 1024
+	listenQueueSize = 1
 )
 
 var _ notifier.Subscription = &standardSubscriber{}

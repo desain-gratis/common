@@ -16,7 +16,7 @@ func WaitReady(ctx context.Context) (raft.EventLeaderUpdate, notifier.Subscripti
 		return raft.EventLeaderUpdate{}, nil, ErrRaftWrapperNotFound
 	}
 
-	sub, err := topic.Subscribe(ctx, impl.NewStandardSubscriber(func(a any) bool {
+	sub, err := topic.Subscribe(impl.NewStandardSubscriber(func(a any) bool {
 		elu, ok := a.(raft.EventLeaderUpdate)
 		if !ok {
 			return true

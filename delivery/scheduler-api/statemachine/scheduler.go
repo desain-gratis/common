@@ -14,6 +14,7 @@ import (
 	"github.com/desain-gratis/common/lib/notifier"
 	notifier_impl "github.com/desain-gratis/common/lib/notifier/impl"
 	"github.com/desain-gratis/common/lib/raft"
+	runneretcd "github.com/desain-gratis/common/lib/raft/runner-etcd"
 	entity "github.com/desain-gratis/common/types/entity/scheduler"
 )
 
@@ -80,6 +81,11 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 	switch cmd.Name {
 
 	case Command_Subscribe:
+		// todo maybe have Init() to get data but this work
+		if entry.SourceNodeID != runneretcd.GetID(ctx) {
+			return nil, fmt.Errorf("%w: not the intended subscriber", ErrInvalidOperation)
+		}
+
 		// Subscribe to raft events in the RaftStorage
 		subs, err := m.topic.Subscribe(
 			notifier_impl.NewStandardSubscriber(nil),
@@ -87,6 +93,7 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 		if err != nil {
 			return nil, err
 		}
+
 		subs.Start()
 
 		return subs, nil

@@ -23,7 +23,7 @@ var (
 type leader struct {
 	*worker
 
-	client     StateMachineClient
+	client     *statemachine.Client
 	timersLock *sync.RWMutex
 	timers     map[string]*time.Timer
 	id         uint64
@@ -69,10 +69,16 @@ func getTask(taskish any) *entity.RecurringTask {
 // Main loop for leader
 func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Time) {
 	logger(ctx).Info("leader: initial check")
+	if ctx.Err() != nil {
+		return
+	}
 
 	// TODO: make it more elegant (state machine style, wait for worker events until ready)
 	for range 10 {
-		err := ls.periodicCheck(ctx, t)
+		if ctx.Err() != nil {
+			return
+		}
+		err := ls.healthCheck(ctx, t)
 		if err != nil {
 			if errors.Is(err, ErrNoHealthyNode) {
 				logger(ctx).Warn("leader: no healthy node, retrying")
@@ -82,8 +88,10 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 			logger(ctx).Error("leader: failed to do initial periodic check", slog.Any("err", err))
 			return
 		}
-
 		break
+	}
+	if ctx.Err() != nil {
+		return
 	}
 
 	logger(ctx).Info("leader: loading recurring task definition")
@@ -117,6 +125,7 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 		})
 	}
 
+	logger(ctx).Info("leader: starting the main leader loop")
 	for {
 		select {
 		case <-ctx.Done():
@@ -125,6 +134,7 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 			return // defer closes the subscription (outside of Handler, todo: refactor to make it easy to read)
 
 		case t := <-ls.ticker.C:
+			logger(ctx).Debug("leader: periodic poll")
 			if ctx.Err() != nil {
 				err := ctx.Err()
 				logger(ctx).Error("leader: context finished (in ticker)", slog.Any("err", err))
@@ -245,7 +255,9 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 }
 
 func (ls *leader) triggerGenerate(ctx context.Context, task *entity.RecurringTask, t time.Time) error {
-	_, err := ls.client.Propose(ctx, statemachine.GenerateRecurringTaskExecution{
+	// to avoid deadlock in the main leader loop, we use propose async;
+	// or if we want to retrieve value, Propose inside goroutine.
+	err := ls.client.ProposeAsync(ctx, statemachine.GenerateRecurringTaskExecution{
 		Task:       task,
 		ServerTime: t.In(task.UserTime.Location()),
 	})
@@ -256,8 +268,8 @@ func (ls *leader) triggerGenerate(ctx context.Context, task *entity.RecurringTas
 	return nil
 }
 
-// check for unhealthy and if found, re-assign task execution, notify worker
-func (ls *leader) periodicCheck(ctx context.Context, t0 time.Time) error {
+// healthCheck, purely local without aligning anything with raft (since it maybe not yet ready)
+func (ls *leader) healthCheck(ctx context.Context, t0 time.Time) error {
 	healthyCount := 0
 
 	// todo: use cache
@@ -314,6 +326,16 @@ func (ls *leader) periodicCheck(ctx context.Context, t0 time.Time) error {
 				break
 			}
 		}
+	}
+
+	return nil
+}
+
+// check for unhealthy and if found, re-assign task execution, notify worker
+func (ls *leader) periodicCheck(ctx context.Context, t0 time.Time) error {
+	err := ls.healthCheck(ctx, t0)
+	if err != nil {
+		return err
 	}
 
 	err = ls.assignPendingTasks(ctx, ls.preferredWorker, t0)
@@ -472,12 +494,13 @@ func (ls *leader) assignPendingTask(ctx context.Context, anyHealthyUID uint64, t
 		taskExec.LogURL = lu.String()
 	}()
 
-	result, err := ls.client.Propose(ctx, statemachine.UpdateTaskExecution(taskExec))
+	// Again, propose async to avoid deadlock in the main leader loop
+	// where we will wait state-machine broadcasted event,
+	// which will be stuck because the subscriber (leader) here waits for them.
+	err := ls.client.ProposeAsync(ctx, statemachine.UpdateTaskExecution(taskExec))
 	if err != nil {
 		// determien error, maybe panic or maybe just fail
 		logger(ctx).Error("leader: failed to (re)assign work", slog.Any("err", err))
 		return
 	}
-
-	_ = result
 }

@@ -165,7 +165,6 @@ func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 	if err != nil {
 		return fmt.Errorf("failed to subscribe to scheduler's raft event err=%w", err)
 	}
-	subscriber.Start()
 
 	t0 := time.Now()
 
