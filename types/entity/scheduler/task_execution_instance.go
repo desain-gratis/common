@@ -53,6 +53,9 @@ type TaskExecutionMode string
 const (
 	TaskExecutionModeImmediate TaskExecutionMode = "IMMEDIATE"
 	TaskExecutionModeScheduled TaskExecutionMode = "SCHEDULED"
+
+	// DEPRECATED
+	TaskExecutionModeRecurring TaskExecutionMode = "RECURRING"
 )
 
 type ReccurenceState struct {

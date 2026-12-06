@@ -431,7 +431,7 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 	case entity.TaskExecutionModeImmediate:
 		go w.executeImmediately(ctx, q, taskExecRuntime)
 
-	case entity.TaskExecutionModeScheduled:
+	case entity.TaskExecutionModeScheduled, entity.TaskExecutionModeRecurring:
 		executeAt := time.Until(tq.taskScheduledRunAt)
 
 		// TODO: fine tune (eg maybe grace period etc.)
