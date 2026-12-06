@@ -21,7 +21,6 @@ import (
 	entity "github.com/desain-gratis/common/types/entity/scheduler"
 	"github.com/google/uuid"
 	"github.com/julienschmidt/httprouter"
-	"github.com/minio/simdjson-go"
 )
 
 type httpAPI struct {
@@ -335,119 +334,6 @@ func (h *httpAPI) CreateRecurringTask(w http.ResponseWriter, r *http.Request, p 
 	fmt.Fprint(w, string(resp))
 }
 
-func writeJSON(w http.ResponseWriter, status int, data any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(data)
-}
-
-func parseAggregationInput(
-	r *http.Request,
-) (statemachine.TaskExecutionFilter, string, []string, error) {
-	query := r.URL.Query()
-
-	namespace := strings.TrimSpace(r.Header.Get("X-Namespace"))
-	if namespace == "" {
-		return statemachine.TaskExecutionFilter{}, "", nil,
-			fmt.Errorf("X-Namespace header is required")
-	}
-
-	timezone := query.Get("timezone")
-	if timezone == "" {
-		timezone = "UTC"
-	}
-
-	if _, err := time.LoadLocation(timezone); err != nil {
-		return statemachine.TaskExecutionFilter{}, "", nil,
-			fmt.Errorf("invalid timezone: %s", timezone)
-	}
-
-	filter := statemachine.TaskExecutionFilter{}
-
-	if value := query.Get("before"); value != "" {
-		before, err := time.Parse(time.RFC3339, value)
-		if err != nil {
-			return filter, "", nil,
-				fmt.Errorf("invalid before: expected RFC3339")
-		}
-		filter.Before = &before
-	}
-
-	parseDate := func(key string) (*time.Time, error) {
-		value := query.Get(key)
-		if value == "" {
-			return nil, nil
-		}
-
-		date, err := time.Parse("2006-01-02", value)
-		if err != nil {
-			return nil, fmt.Errorf("invalid %s: expected YYYY-MM-DD", key)
-		}
-
-		return &date, nil
-	}
-
-	var err error
-
-	filter.StartDate, err = parseDate("start_date")
-	if err != nil {
-		return filter, "", nil, err
-	}
-
-	filter.EndDate, err = parseDate("end_date")
-	if err != nil {
-		return filter, "", nil, err
-	}
-
-	if filter.StartDate != nil &&
-		filter.EndDate != nil &&
-		filter.StartDate.After(*filter.EndDate) {
-		return filter, "", nil,
-			fmt.Errorf("start_date must not be after end_date")
-	}
-
-	if value := query["execution_status"]; len(value) > 0 {
-		for _, v := range value {
-			if strings.TrimSpace(v) == "" {
-				return filter, "", nil,
-					fmt.Errorf("execution_status cannot be empty")
-			}
-			filter.ExecutionStatus = append(filter.ExecutionStatus, entity.ExecutionStatus(v))
-		}
-	}
-
-	if value := query.Get("assignment_status"); value != "" {
-		v := entity.AssignmentStatus(value)
-		filter.AssignmentStatus = &v
-	}
-
-	if values := query["assigned_node"]; len(values) > 0 {
-		for _, value := range values {
-			nodeID, err := strconv.ParseUint(value, 10, 64)
-			if err != nil {
-				return filter, "", nil,
-					fmt.Errorf("invalid assigned_node: %s", value)
-			}
-			filter.AssignedNode = append(filter.AssignedNode, nodeID)
-		}
-	}
-
-	indexes := []string{namespace}
-
-	if value := query.Get("queue_id"); value != "" {
-		indexes = append(indexes, value)
-	} else if query.Has("id") {
-		return filter, "", nil,
-			fmt.Errorf("queue_id is required when id is specified")
-	}
-
-	if value := query.Get("id"); value != "" {
-		indexes = append(indexes, value)
-	}
-
-	return filter, timezone, indexes, nil
-}
-
 func (q *httpAPI) TailLog(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
 	if r.URL.Query().Get("task_id") == "" {
 		q.tailLogAll(q.ctx, w, r, p)
@@ -466,14 +352,25 @@ func (q *httpAPI) tailLogFiltered(
 	queueID := r.URL.Query().Get("queue_id")
 	taskID := r.URL.Query().Get("task_id")
 
-	// TODO: log management
-	// task, err := q.worker.teStorageV2.GetByID(r.Context(), q.namespace, queueID, taskID)
-	// if err != nil {
-	// 	writeJSON(w, http.StatusBadRequest, map[string]string{
-	// 		"error": err.Error(),
-	// 	})
-	// 	return
-	// }
+	task, err := q.worker.teStorageV2.GetByID(
+		r.Context(),
+		q.namespace,
+		queueID,
+		taskID,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": err.Error(),
+		})
+		return
+	}
+
+	if time.Now().Add(15 * time.Minute).Before(task.ScheduledRunAt) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "logs not available yet",
+		})
+		return
+	}
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -482,14 +379,13 @@ func (q *httpAPI) tailLogFiltered(
 	}
 
 	var queueState *queueState
+
 	func() {
 		q.worker.queue.queueByIDLock.RLock()
 		defer q.worker.queue.queueByIDLock.RUnlock()
 
 		queueState = q.worker.queue.queueByID[queueID]
 	}()
-
-	// might miss subtle case / duplcate
 
 	if queueState == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{
@@ -502,88 +398,116 @@ func (q *httpAPI) tailLogFiltered(
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
-	// so that the client knew server is up (before receiving any message)
+	// Tell the client that the stream is established.
 	w.Write([]byte{'\n'})
 	flusher.Flush()
 
-	reader := queueState.logBuf.BlockingReader()
+	ctx, cancel := context.WithCancel(appCtx)
+	defer cancel()
 
-	// just tail the latest log
-	reader.Reset()
+	// Also stop when the HTTP connection is closed.
+	go func() {
+		select {
+		case <-r.Context().Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	taskScanner := newTaskLogScanner(taskID)
+
+	// ---
+	// pre-1. get ringbuffer first
+	// --
+
+	reader := queueState.logBuf.BlockingReader()
+	reader.Reset() // can also intentionally read from initial ring buffer, allow duplicate, but hopeflly avoid many loss.
+	// reader Reset() first since we need to read from file archive first that can take time.
+	// client must do the de-duplication themself then
 
 	var closeOnce sync.Once
+
 	closeReader := func() {
 		closeOnce.Do(func() {
 			reader.Close()
 		})
 	}
 
-	go func() {
-		defer closeReader()
+	defer closeReader()
 
-		select {
-		case <-r.Context().Done():
-			return
-		case <-appCtx.Done():
-			return
+	// ---------------------------------------------------------
+	// 1. Replay historical Lumberjack logs.
+	// ---------------------------------------------------------
+
+	files, err := taskLogFiles(queueID, task.ScheduledRunAt)
+	if err != nil {
+		log.Printf("task log: discover files for queue %s: %v", queueID, err)
+	} else {
+		for _, filename := range files {
+			if ctx.Err() != nil {
+				return
+			}
+
+			if err := scanTaskLogFile(
+				filename,
+				taskScanner,
+				w,
+				flusher,
+			); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+
+				log.Printf(
+					"task log: scan %s: %v",
+					filename,
+					err,
+				)
+			}
 		}
+	}
+
+	// ---------------------------------------------------------
+	// 2. Finished tasks only need historical logs.
+	// ---------------------------------------------------------
+
+	switch task.Status {
+	case entity.ExecutionStatusCancelled,
+		entity.ExecutionStatusFailed,
+		entity.ExecutionStatusSucceed:
+		return
+	}
+
+	// ---------------------------------------------------------
+	// 3. Continue with real-time ring-buffer updates.
+	// ---------------------------------------------------------
+
+	go func() {
+		<-ctx.Done()
+		closeReader()
 	}()
 
 	scanner := bufio.NewScanner(reader)
+
 	buf := make([]byte, 4*1024)
 	scanner.Buffer(buf, 64*1024)
 
-	// Reuse a single ParsedJson, Element, Object, and Elements across all lines
-	var (
-		pj   *simdjson.ParsedJson
-		elem *simdjson.Element
-		// obj   simdjson.Object
-		// elems simdjson.Elements
-		err error
-	)
-
 	for scanner.Scan() {
-		err = scanner.Err()
-		if err != nil {
-			break
+		if ctx.Err() != nil {
+			return
 		}
 
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue // Skip blank lines
+		if err := taskScanner.WriteLine(
+			w,
+			flusher,
+			scanner.Bytes(),
+		); err != nil {
+			return
 		}
+	}
 
-		// Parse just this single line, reusing the internal tape memory in 'pj'
-		pj, err = simdjson.Parse(line, pj)
-		if err != nil {
-			log.Printf("parse err: %v", err)
-			continue
-		}
-
-		// Get the root iterator for this single JSON document
-		iter := pj.Iter()
-
-		elem, err = iter.FindElement(elem, "task_id")
-		if err != nil {
-			// log.Printf("find element err: %v", err)
-			continue
-		}
-
-		bts, err := elem.Iter.StringBytes()
-		if err != nil {
-			log.Printf("stringbytes err: %v", err)
-			continue
-		}
-
-		if string(bts) != taskID {
-			continue
-		}
-
-		// todo: signal to close the stream
-
-		w.Write(line)
-		w.Write([]byte{'\n'})
-		flusher.Flush()
+	if err := scanner.Err(); err != nil && ctx.Err() == nil {
+		log.Printf("task log: ring buffer scanner: %v", err)
 	}
 }
 
@@ -728,4 +652,117 @@ func transformTaskExecutionEvent(msg any) any {
 		"table":          eventName,
 		"task_execution": te,
 	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func parseAggregationInput(
+	r *http.Request,
+) (statemachine.TaskExecutionFilter, string, []string, error) {
+	query := r.URL.Query()
+
+	namespace := strings.TrimSpace(r.Header.Get("X-Namespace"))
+	if namespace == "" {
+		return statemachine.TaskExecutionFilter{}, "", nil,
+			fmt.Errorf("X-Namespace header is required")
+	}
+
+	timezone := query.Get("timezone")
+	if timezone == "" {
+		timezone = "UTC"
+	}
+
+	if _, err := time.LoadLocation(timezone); err != nil {
+		return statemachine.TaskExecutionFilter{}, "", nil,
+			fmt.Errorf("invalid timezone: %s", timezone)
+	}
+
+	filter := statemachine.TaskExecutionFilter{}
+
+	if value := query.Get("before"); value != "" {
+		before, err := time.Parse(time.RFC3339, value)
+		if err != nil {
+			return filter, "", nil,
+				fmt.Errorf("invalid before: expected RFC3339")
+		}
+		filter.Before = &before
+	}
+
+	parseDate := func(key string) (*time.Time, error) {
+		value := query.Get(key)
+		if value == "" {
+			return nil, nil
+		}
+
+		date, err := time.Parse("2006-01-02", value)
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s: expected YYYY-MM-DD", key)
+		}
+
+		return &date, nil
+	}
+
+	var err error
+
+	filter.StartDate, err = parseDate("start_date")
+	if err != nil {
+		return filter, "", nil, err
+	}
+
+	filter.EndDate, err = parseDate("end_date")
+	if err != nil {
+		return filter, "", nil, err
+	}
+
+	if filter.StartDate != nil &&
+		filter.EndDate != nil &&
+		filter.StartDate.After(*filter.EndDate) {
+		return filter, "", nil,
+			fmt.Errorf("start_date must not be after end_date")
+	}
+
+	if value := query["execution_status"]; len(value) > 0 {
+		for _, v := range value {
+			if strings.TrimSpace(v) == "" {
+				return filter, "", nil,
+					fmt.Errorf("execution_status cannot be empty")
+			}
+			filter.ExecutionStatus = append(filter.ExecutionStatus, entity.ExecutionStatus(v))
+		}
+	}
+
+	if value := query.Get("assignment_status"); value != "" {
+		v := entity.AssignmentStatus(value)
+		filter.AssignmentStatus = &v
+	}
+
+	if values := query["assigned_node"]; len(values) > 0 {
+		for _, value := range values {
+			nodeID, err := strconv.ParseUint(value, 10, 64)
+			if err != nil {
+				return filter, "", nil,
+					fmt.Errorf("invalid assigned_node: %s", value)
+			}
+			filter.AssignedNode = append(filter.AssignedNode, nodeID)
+		}
+	}
+
+	indexes := []string{namespace}
+
+	if value := query.Get("queue_id"); value != "" {
+		indexes = append(indexes, value)
+	} else if query.Has("id") {
+		return filter, "", nil,
+			fmt.Errorf("queue_id is required when id is specified")
+	}
+
+	if value := query.Get("id"); value != "" {
+		indexes = append(indexes, value)
+	}
+
+	return filter, timezone, indexes, nil
 }
