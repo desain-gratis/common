@@ -51,7 +51,6 @@ type ExecutionState struct {
 type TaskExecutionMode string
 
 const (
-	TaskExecutionModeRecurring TaskExecutionMode = "RECURRING"
 	TaskExecutionModeImmediate TaskExecutionMode = "IMMEDIATE"
 	TaskExecutionModeScheduled TaskExecutionMode = "SCHEDULED"
 )

@@ -165,34 +165,49 @@ func (h *httpAPI) GetHourlyCount(
 }
 
 func (h *httpAPI) ExecuteTask(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
-	payload, err := io.ReadAll(r.Body)
+	payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024*1024))
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, "WADUUH: %v", err)
+		writeJSON(w, http.StatusBadRequest, "failed to read data")
 		return
 	}
+	defer r.Body.Close()
 
 	var input entity.TaskExecution
 	err = json.Unmarshal(payload, &input)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, "WADUUH: %v", err)
+		writeJSON(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 
 	t0 := time.Now()
+
+	if input.ExecutionMode == "" {
+		input.ExecutionMode = entity.TaskExecutionModeImmediate
+		input.ScheduledRunAt = t0
+	}
+
+	if input.ScheduledRunAt.IsZero() {
+		input.ScheduledRunAt = t0
+	}
+
+	if input.ExecutionMode == entity.TaskExecutionModeScheduled {
+		if input.ScheduledRunAt.Before(t0) {
+			writeJSON(w, http.StatusBadRequest, "invalid scheduled time")
+			return
+		}
+	}
 
 	taskExec := &entity.TaskExecution{
 		Ns:             input.Ns,
 		Id:             uuid.NewString(),
 		ParentId:       input.ParentId,
 		QueueID:        input.QueueID,
-		ScheduledRunAt: t0,
+		ScheduledRunAt: input.ScheduledRunAt.In(input.UserTime.Location()),
 		Status:         entity.ExecutionStatusPending,
 		Input:          input.Input,
 		UserTime:       input.UserTime,
-		ExecutionMode:  entity.TaskExecutionModeImmediate,
-		PublishedAt:    t0,
+		ExecutionMode:  input.ExecutionMode,
+		PublishedAt:    t0.In(input.UserTime.Location()),
 
 		// overwrriten
 		AssignmentState: nil,
@@ -206,20 +221,11 @@ func (h *httpAPI) ExecuteTask(w http.ResponseWriter, r *http.Request, p httprout
 
 	result, err := h.raftClient.Propose(r.Context(), data)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, "XXX UWADUUH: %v %v", err, data)
+		writeJSON(w, http.StatusInternalServerError, fmt.Sprintf("failed to store task: %v", err))
 		return
 	}
 
-	resp, err := json.Marshal(result)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, "XXX UWADUUH: %v %v", err, data)
-		return
-	}
-
-	w.WriteHeader(http.StatusCreated)
-	fmt.Fprint(w, string(resp))
+	writeJSON(w, http.StatusCreated, result)
 }
 
 func (h *httpAPI) CancelRecurringTask(w http.ResponseWriter, r *http.Request, p httprouter.Params) {

@@ -362,7 +362,7 @@ func (m *RaftStorage) generateRecurringTasks(ctx context.Context, entry raft.Ent
 			PublishedAt:      serverTime.In(task.UserTime.Location()),
 			Input:            task.Input,
 			UserTime:         task.UserTime,
-			ExecutionMode:    entity.TaskExecutionModeRecurring,
+			ExecutionMode:    entity.TaskExecutionModeScheduled,
 			AssignmentStatus: entity.AssignmentStatusPending,
 			ExecutionState:   nil,
 			RecurringTaskID:  &task.Id,

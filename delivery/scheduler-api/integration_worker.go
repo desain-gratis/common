@@ -429,47 +429,15 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 
 	switch taskExec.ExecutionMode {
 	case entity.TaskExecutionModeImmediate:
-		func() {
-			defer w.scheduledLock.Unlock()
-			w.scheduledLock.Lock()
-			w.scheduled[queueTaskPair{taskExec.QueueID, taskExec.Id}] = taskExecRuntime
-		}()
+		go w.executeImmediately(ctx, q, taskExecRuntime)
 
-		go func() {
-			select {
-			case q <- taskExecRuntime:
-				logger(ctx).Info("worker: queued for immediate execution")
-			default:
-				logger(ctx).Warn("worker: failed to queue for immediate execution")
-			}
-		}()
-
-	case entity.TaskExecutionModeRecurring, entity.TaskExecutionModeScheduled:
+	case entity.TaskExecutionModeScheduled:
 		executeAt := time.Until(tq.taskScheduledRunAt)
 
 		// TODO: fine tune (eg maybe grace period etc.)
 		if executeAt <= 0 {
-			go func() {
-				select {
-				case q <- taskExecRuntime:
-					logger(ctx).Info("worker: queued for immediate execution (scheduled in progress / interrupted task)")
-
-					func() {
-						defer w.scheduledLock.Unlock()
-						w.scheduledLock.Lock()
-						w.scheduled[queueTaskPair{taskExec.QueueID, taskExec.Id}] = taskExecRuntime
-					}()
-
-					logger(ctx).Info(
-						fmt.Sprintf(
-							"worker: immediate task execution at %v",
-							taskExec.ScheduledRunAt.In(taskExec.UserTime.Location()),
-						),
-					)
-				default:
-					logger(ctx).Warn("worker: failed to queue for immediate execution (scheduled missed/interrupted task)")
-				}
-			}()
+			// todo evaluate using go routine.. (maybe we can ommit)
+			go w.executeImmediately(ctx, q, taskExecRuntime)
 			break
 		}
 
@@ -534,11 +502,11 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 func (w *worker) close(ctx context.Context) error {
 	// signal to stop loading / taking new task to execute in worker
 	// the source raft may still be active
-	log.Println("drain")
+	log.Println("worker: drain")
 	close(w.drain)
 
 	// signal all of the loaded task that we're closing
-	log.Println("cancelling all the tasks")
+	log.Println("worker: cancelling all the tasks")
 	func() {
 		w.scheduledLock.Lock()
 		defer w.scheduledLock.Unlock()
@@ -554,11 +522,34 @@ func (w *worker) close(ctx context.Context) error {
 	// each executor should respect the cancelation signal and handle accordingly
 	// source raft may still be active, so we can do some clean up like report shutdown, etc. (for later)
 
+	log.Println("worker: closing the queue")
 	w.queue.close(ctx)
 
-	log.Println("closed properly")
+	log.Println("worker: closed properly")
 
 	return nil
+}
+
+func (w *worker) executeImmediately(ctx context.Context, q chan *TaskExecutionRuntime, taskExecRuntime *TaskExecutionRuntime) {
+	select {
+	case q <- taskExecRuntime:
+		logger(ctx).Info("worker: queued for immediate execution")
+
+		func() {
+			defer w.scheduledLock.Unlock()
+			w.scheduledLock.Lock()
+			w.scheduled[queueTaskPair{taskExecRuntime.QueueID, taskExecRuntime.Id}] = taskExecRuntime
+		}()
+
+		logger(ctx).Info(
+			fmt.Sprintf(
+				"worker: immediate task execution at %v",
+				taskExecRuntime.ScheduledRunAt.In(taskExecRuntime.UserTime.Location()),
+			),
+		)
+	default:
+		logger(ctx).Warn("worker: failed to queue for immediate execution (scheduled missed/interrupted task)")
+	}
 }
 
 type timeQueue struct {
