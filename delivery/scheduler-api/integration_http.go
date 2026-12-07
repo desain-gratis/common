@@ -31,8 +31,17 @@ type httpAPI struct {
 	eventsApi  *notifier_api.Api
 }
 
-func (h *httpAPI) Hello(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
-	taskCh, errCh := h.tes.GetAll(r.Context(), "deployd")
+func (h *httpAPI) GetAllByFilter(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
+	filter, location, indexes, err := parseAggregationInput(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": err.Error(),
+		})
+		return
+	}
+
+	// Get all with filter
+	taskCh, errCh := h.tes.GetAllWithFilter(r.Context(), filter, location, indexes...)
 	for taskCh != nil || errCh != nil {
 		select {
 		case task, ok := <-taskCh:
