@@ -83,7 +83,11 @@ const (
 )
 
 type ExecutionState struct {
-	ActualRunAt      *time.Time `json:"actual_run_at"`
+	ActualRunAt *time.Time `json:"actual_run_at"`
+
+	// if task is not completed yet (context cancelled by interrupt or user cancel);
+	// it will be retried.
+	// if task is completed, restart/not depend on user specified result or  error.
 	CompletedAt      *time.Time `json:"completed_at"`
 	Output           any        `json:"output,omitempty"`
 	Error            *string    `json:"error,omitempty"`
