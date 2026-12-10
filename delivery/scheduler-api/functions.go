@@ -74,11 +74,14 @@ func taskFunctionHarness(ctx context.Context, fn Executor, log *slog.Logger, cli
 
 		runAt := time.Now().In(taskExec.UserTime.Location())
 		taskExec.Status = entity.ExecutionStatusInProgress
-		if taskExec.ExecutionState == nil {
-			taskExec.ExecutionState = &entity.ExecutionState{}
-		}
-		taskExec.ExecutionState.ActualRunAt = &runAt
-		taskExec.ExecutionState.Attempt = taskExec.ExecutionState.Attempt + 1
+
+		// everytime this function is called, create the execution state
+		execState := &entity.ExecutionState{}
+		execState.ActualRunAt = &runAt
+
+		// Deprecated, to support old one
+		taskExec.ExecutionState = execState
+		taskExec.Attempts = append(taskExec.Attempts, execState)
 
 		log.Info(fmt.Sprintf("worker: updating task execution, from %v to %v", fromStatus, entity.ExecutionStatusInProgress))
 
@@ -113,13 +116,18 @@ func taskFunctionHarness(ctx context.Context, fn Executor, log *slog.Logger, cli
 
 		if err != nil {
 			taskExec.Status = entity.ExecutionStatusFailed
+			errStr := err.Error()
+			execState.Error = &errStr
+			execState.ErrorIsRetryable = errors.Is(err, ErrRetryable)
 		} else {
 			taskExec.Status = entity.ExecutionStatusSucceed
 		}
 
 		tComplete := time.Now().In(taskExec.UserTime.Location())
-		taskExec.ExecutionState.CompletedAt = &tComplete
-		taskExec.ExecutionState.Output = out
+
+		// should update the taskExec
+		execState.CompletedAt = &tComplete
+		execState.Output = out
 
 		log.Info("worker: task execution finished")
 

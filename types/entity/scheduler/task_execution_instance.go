@@ -21,8 +21,14 @@ type TaskExecution struct {
 	ScheduledRunAt time.Time `json:"scheduled_run_at"`
 	UserTime       time.Time `json:"user_time"`
 
-	Status         ExecutionStatus `json:"status"`
+	// if State = ExecutionStatusFailed & ExecutionStatusSucceed, will have the final data
+	// For ExecutionStatusInProgress & ExecutionStatusInterrupted, will only have partial data (eg. start execution time)
+	Status ExecutionStatus `json:"status"`
+
+	// deprecated: use attempts, this one is only used to store the "latest" execution state for backward compability
 	ExecutionState *ExecutionState `json:"execution_state"`
+
+	Attempts []*ExecutionState `json:"attempts"`
 
 	AssignmentStatus AssignmentStatus `json:"assignment_status"`
 	AssignmentState  *AssignmentState `json:"assignment_state"`
@@ -33,19 +39,55 @@ type TaskExecution struct {
 
 	CancelReason *string `json:"cancel_reason,omitempty"`
 
+	RetryPolicy *RetryPolicy `json:"retry_policy"`
+
 	PublishedAt time.Time `json:"published_at"`
 	URLx        string    `json:"url"`
 
 	LogURL string `json:"log_url"`
 }
 
+type RetryPolicy struct {
+	DelayStrategy RetryDelayStrategy `json:"delay_strategy"`
+	MaximumRetry  int                `json:"maximum_retry"`
+
+	// Will disable
+	DisableManualRetry bool `json:"disable_manual_retry"`
+
+	DelayStrategyLinearParam      *DelayStrategyLinearParam      `json:"delay_strategy_linear_param"`
+	DelayStrategyExponentialParam *DelayStrategyExponentialParam `json:"delay_strategy_exponential_param"`
+}
+
+type DelayStrategyLinearParam struct {
+	Delay time.Duration `json:"delay"`
+}
+
+type DelayStrategyExponentialParam struct {
+	InitialDelay time.Duration `json:"initial_delay"`
+}
+
+var DefaultRetryPolicy = RetryPolicy{
+	MaximumRetry:       3,
+	DisableManualRetry: false,
+	DelayStrategy:      RetryDelayStrategyLinear,
+	DelayStrategyLinearParam: &DelayStrategyLinearParam{
+		Delay: 30 * time.Second,
+	},
+}
+
+type RetryDelayStrategy string
+
+const (
+	RetryDelayStrategyLinear      RetryDelayStrategy = "LINEAR"
+	RetryDelayStrategyExponential RetryDelayStrategy = "EXPONENTIAL"
+)
+
 type ExecutionState struct {
-	ActualRunAt *time.Time `json:"actual_run_at"`
-	CompletedAt *time.Time `json:"completed_at"`
-	Output      any        `json:"output,omitempty"`
-	Error       any        `json:"error,omitempty"`
-	AllowRetry  *bool      `json:"allow_retry,omitempty"`
-	Attempt     int        `json:"attempt,omitempty"`
+	ActualRunAt      *time.Time `json:"actual_run_at"`
+	CompletedAt      *time.Time `json:"completed_at"`
+	Output           any        `json:"output,omitempty"`
+	Error            *string    `json:"error,omitempty"`
+	ErrorIsRetryable bool       `json:"error_is_retryable,omitempty"`
 }
 
 type TaskExecutionMode string
