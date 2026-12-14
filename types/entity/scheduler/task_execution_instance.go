@@ -249,15 +249,13 @@ func (a *TaskExecution) Copy() *TaskExecution {
 	}
 
 	if a.ExecutionState != nil {
-		copyExecutionState(a.ExecutionState, cp.ExecutionState)
+		cp.ExecutionState = copyExecutionState(a.ExecutionState)
 	}
 
 	if len(a.Attempts) > 0 {
 		attempts := make([]*ExecutionState, len(a.Attempts))
 		for _, attempt := range a.Attempts {
-			var esCopy ExecutionState
-			copyExecutionState(attempt, &esCopy)
-			attempts = append(attempts, &esCopy)
+			attempts = append(attempts, copyExecutionState(attempt))
 		}
 	}
 
@@ -284,7 +282,13 @@ func (a *TaskExecution) Copy() *TaskExecution {
 	return &cp
 }
 
-func copyExecutionState(original *ExecutionState, copy *ExecutionState) {
+func copyExecutionState(original *ExecutionState) *ExecutionState {
+	var copy ExecutionState
+	copy.ActualRunAt = new(time.Time)
+	copy.ChildId = new(string)
+	copy.CompletedAt = new(time.Time)
+	copy.Error = new(string)
+
 	if original.ActualRunAt != nil {
 		*copy.ActualRunAt = *original.ActualRunAt
 	}
@@ -302,4 +306,6 @@ func copyExecutionState(original *ExecutionState, copy *ExecutionState) {
 	if original.ChildId != nil {
 		*copy.ChildId = *original.ChildId
 	}
+
+	return &copy
 }
