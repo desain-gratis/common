@@ -245,7 +245,7 @@ func (rc *RaftWrapper) serveRaft(ctx context.Context) {
 		rm := make(chan readyMetric)
 
 		go func() {
-			tickStat := time.NewTicker(5 * time.Second)
+			tickStat := time.NewTicker(1 * time.Minute)
 			defer tickStat.Stop()
 
 			var readyStat, applyStat streamStat
