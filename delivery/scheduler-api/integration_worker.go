@@ -378,7 +378,17 @@ func (w *worker) loadTaskExec(ctx context.Context, taskExec *entity.TaskExecutio
 	func() {
 		defer w.scheduledLock.Unlock()
 		w.scheduledLock.Lock()
-		_, isLoadedAlready = w.scheduled[queueTaskPair{taskExec.QueueID, taskExec.Id}]
+		prev, ok := w.scheduled[queueTaskPair{taskExec.QueueID, taskExec.Id}]
+		if !ok {
+			return
+		}
+		if prev.ctx.Err() != nil {
+			// already finished; not considered to be done
+			// allow for retry
+			return
+		}
+
+		isLoadedAlready = true
 	}()
 	if isLoadedAlready {
 		// we already hold the task in memory

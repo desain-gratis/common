@@ -132,12 +132,12 @@ func (q *queueManager) start(ctx context.Context, client *statemachine.Client) e
 				q.wg.Go(func() {
 
 					for task := range queue.queue {
-						// todo: more proper context handlling & app shutdown handling
 						if ctx.Err() != nil {
 							break
 						}
 
 						fnWithHarness(task)
+						task.Cancel(nil)
 					}
 				})
 			}
