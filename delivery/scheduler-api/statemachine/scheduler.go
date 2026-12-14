@@ -122,10 +122,11 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 
 		result, err := m.taskExecutionUsecaseV2.Post(ctx, t, metadata{EventID: entry.Index})
 		if err != nil {
+			// todo for all: handling error for fatal
 			return nil, err
 		}
 
-		m.topic.Broadcast(ctx, EventTaskExecutionCreated(data))
+		m.topic.Broadcast(ctx, EventTaskExecutionCreated(result))
 
 		return result, nil
 	case Command_Worker_UpdateTaskExecution:
@@ -136,25 +137,31 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 
 		t := (*entity.TaskExecution)(data)
 
-		getData, err := m.taskExecutionUsecaseV2.GetByID(ctx, t.Ns, t.QueueID, t.Id)
+		prev, err := m.taskExecutionUsecaseV2.GetByID(ctx, t.Ns, t.QueueID, t.Id)
 		if err != nil {
 			return nil, err
 		}
-		if getData == nil {
+		if prev == nil {
 			return nil, fmt.Errorf("task execution does not exist")
 		}
 
-		err = ValidateUpdate(getData, t)
+		err = ValidateUpdate(prev, t)
 		if err != nil {
 			return nil, err
 		}
 
-		err = ValidateInProgress(entry.SourceNodeID, getData, t)
+		err = ValidateInProgress(entry.SourceNodeID, prev, t)
 		if err != nil {
 			return nil, err
 		}
 
 		result, err := m.taskExecutionUsecaseV2.Post(ctx, t, metadata{EventID: entry.Index})
+		if err != nil {
+			return nil, err
+		}
+
+		// special handling for sub-task
+		err = m.checkParent(ctx, prev, t, entry)
 		if err != nil {
 			return nil, err
 		}
@@ -221,9 +228,184 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 		m.topic.Broadcast(ctx, EventWorkerShutdown(w))
 
 		return "SUCCESS", nil
+	case Command_RetryTaskExecution:
+		// a retry, is turning a completed task that is not yet success (failed / cancelled )
+		// in to a retrying state, while creating a new child task
+		// later, when the child task is completed, the state machine will update the parent again
+
+		data, err := parseAs[RetryTaskExecution](cmd.Value)
+		if err != nil {
+			return nil, err
+		}
+
+		t := (*entity.TaskExecution)(data)
+
+		publishedAt := t.PublishedAt // modified during input;
+		// maybe we can update the RetryTaskExecution message to cantain other field (instead of pure task)
+
+		task, err := m.taskExecutionUsecaseV2.GetByID(ctx, t.Ns, t.QueueID, t.Id)
+		if err != nil {
+			return nil, err
+		}
+		if task == nil {
+			return nil, fmt.Errorf("task execution does not exist")
+		}
+
+		// todo: move to a function / shared validation
+
+		if !task.IsCompleted() {
+			return nil, fmt.Errorf("task is not completed")
+		}
+
+		if task.Status == entity.ExecutionStatusSucceed {
+			// todo: return special error
+			// since it should not retry succeessful task
+			return nil, fmt.Errorf("already succeed")
+		}
+
+		completedAttempts := filterCompletedAttempts(task.Attempts)
+		latestAttempt := completedAttempts[len(completedAttempts)-1]
+
+		// for ExecutionStatusFailed will have error in the latest attempt
+		// for ExecutionStatusCancelled will not have an error
+		if latestAttempt.Error != nil {
+			if !latestAttempt.ErrorIsRetryable {
+				return nil, fmt.Errorf("error is not retryable: %v", *latestAttempt.Error)
+			}
+		}
+
+		retryCount := task.RetryCount + 1
+		completedAt := latestAttempt.CompletedAt
+
+		// for now, just to be safe
+		// todo: maybe stricter with Fatal (since it's not an input problem, but a state inconsitency: since all completed task MUST have completedAt latest attempt
+		if completedAt == nil {
+			// log WARN (because some operation are async, so caller may not know)
+			return nil, fmt.Errorf("no completed time: should be fatal!")
+		}
+
+		if task.RetryPolicy == nil {
+			task.RetryPolicy = &entity.DefaultRetryPolicy
+		}
+
+		nextRetry, err := task.RetryPolicy.NextRetry(retryCount, *completedAt)
+		if err != nil {
+			return nil, fmt.Errorf("err retry: %w", err)
+		}
+
+		// == create sub-task
+
+		// Todo: maybye use new function to create blank task based on an existing task
+		childID := fmt.Sprintf("%v/%d", task.Id, retryCount) // deterministic ID
+		retryTask := &entity.TaskExecution{
+			ParentId:         &task.Id, // important one
+			Ns:               task.Ns,
+			Id:               childID,
+			QueueID:          task.QueueID,
+			ScheduledRunAt:   nextRetry,
+			Status:           entity.ExecutionStatusPending,
+			PublishedAt:      publishedAt,
+			Input:            task.Input,
+			UserTime:         task.UserTime,
+			ExecutionMode:    entity.TaskExecutionModeScheduled,
+			AssignmentStatus: entity.AssignmentStatusPending, // can be the same as task, but let's follow the recurring task creation pattern
+			ExecutionState:   nil,
+			Attempts:         nil,
+			RetryPolicy:      &entity.NoneRetryPolicy, // retry task should not be retried
+			RecurringTaskID:  &task.Id,
+		}
+		retryTaskResult, err := m.taskExecutionUsecaseV2.Post(ctx, retryTask, metadata{EventID: entry.Index})
+		if err != nil {
+			return nil, err
+		}
+
+		// == end create sub-task
+
+		// update original task to retrying
+		task.Status = entity.ExecutionStatusRetrying
+		task.RetryCount = retryCount
+		task.ChildIds = append(task.ChildIds, childID)
+		result, err := m.taskExecutionUsecaseV2.Post(ctx, task, metadata{EventID: entry.Index})
+		if err != nil {
+			return nil, err
+		}
+
+		// sub-task created, original task updated
+		m.topic.Broadcast(ctx, EventTaskExecutionCreated(retryTaskResult))
+		m.topic.Broadcast(ctx, EventTaskExecutionUpdated(result))
+
+		return result, nil
 	default:
 		return nil, fmt.Errorf("%w command: %s", errors.ErrUnsupported, cmd.Name)
 	}
+}
+
+func (m *RaftStorage) checkParent(ctx context.Context, original, update *entity.TaskExecution, entry raft.EntryV2) error {
+	if original.ParentId == nil || *original.ParentId == "" {
+		// it's not a sub-task
+		return nil
+	}
+
+	parentTask, err := m.taskExecutionUsecaseV2.GetByID(ctx, original.Ns, original.QueueID, *original.ParentId)
+	if err != nil {
+		return err
+	}
+
+	err = m.checkRetryingParent(ctx, parentTask, original, update, entry)
+	if err != nil {
+		return err
+	}
+
+	// todo: other parent specific hook
+
+	return nil
+}
+
+// sub-task specific for retry logic (todo: consider using different struct than RaftStorage )
+func (m *RaftStorage) checkRetryingParent(ctx context.Context, parent, original, update *entity.TaskExecution, entry raft.EntryV2) error {
+	if parent.Status != entity.ExecutionStatusRetrying {
+		// if parent is not retring, no need to do anything
+		return nil
+	}
+
+	if original.Status != entity.ExecutionStatusInProgress {
+		// todo: later for cancelled task can be moved back to in-progress: a "retry" / from manual retry
+		// (or maybe we can call "rerun" specific for cancellation)
+		return nil
+	}
+
+	if !update.IsCompleted() {
+		// not yet completed
+		return nil
+	}
+
+	if update.Status == entity.ExecutionStatusCancelled {
+		// special case for cancellation, we wont do anything to the parent
+		return nil
+	}
+
+	completedAttempts := filterCompletedAttempts(update.Attempts)
+	latestAttempt := completedAttempts[len(completedAttempts)-1]
+
+	// attribute the attempt by child ID
+	latestAttempt.ChildId = &update.Id
+
+	// update parent with the child completed status (either failure / success)
+	parent.Attempts = append(parent.Attempts, latestAttempt) // put it in the parent
+	parent.Status = update.Status
+
+	// update parent task status
+	parentResult, err := m.taskExecutionUsecaseV2.Post(ctx, parent, metadata{EventID: entry.Index})
+	if err != nil {
+		return err
+	}
+
+	// broadcast the parent result
+	// if failure, it may begin the retry sequence again according to retry policy
+	// if it's successful, then the original taks will also be successful
+	m.topic.Broadcast(ctx, EventTaskExecutionUpdated(parentResult))
+
+	return nil
 }
 
 func ValidateInProgress(proposer uint64, before, after *entity.TaskExecution) error {
@@ -254,7 +436,7 @@ func ValidateUpdate(before, after *entity.TaskExecution) error {
 		switch after.Status {
 		case entity.ExecutionStatusCancelled,
 			entity.ExecutionStatusInterrupted,
-			entity.ExecutionStatusInProgress, // there will be additional in-progress validation (can only done by same worker)
+			entity.ExecutionStatusInProgress, // there will be additional in-progress validation (can only done by same worker, etc.)
 			entity.ExecutionStatusTimeout,
 			entity.ExecutionStatusFailed,
 			entity.ExecutionStatusSucceed:
@@ -267,13 +449,15 @@ func ValidateUpdate(before, after *entity.TaskExecution) error {
 		}
 	case entity.ExecutionStatusInterrupted:
 		switch after.Status {
-		case entity.ExecutionStatusCancelled,
-			entity.ExecutionStatusInProgress:
+		case entity.ExecutionStatusInProgress:
+			return nil
+		}
+	case entity.ExecutionStatusCancelled:
+		switch after.Status {
+		case entity.ExecutionStatusInProgress:
 			return nil
 		}
 	case entity.ExecutionStatusTimeout:
-		fallthrough
-	case entity.ExecutionStatusCancelled:
 		fallthrough
 	case entity.ExecutionStatusFailed:
 		fallthrough
@@ -402,4 +586,14 @@ func parseAs[T any](payload json.RawMessage) (T, error) {
 	var t T
 	err := json.Unmarshal(payload, &t)
 	return t, err
+}
+
+func filterCompletedAttempts(attempts []*entity.ExecutionState) []*entity.ExecutionState {
+	result := make([]*entity.ExecutionState, 0, len(attempts))
+	for _, attempt := range attempts {
+		if attempt.CompletedAt != nil {
+			result = append(result, attempt)
+		}
+	}
+	return result
 }

@@ -83,6 +83,9 @@ func (h *httpAPI) GetDailyCount(
 		return
 	}
 
+	var rootOnly string
+	filter.ParentId = &rootOnly
+
 	results, errs := h.tes.GetDailyCount(
 		r.Context(),
 		filter,
@@ -133,6 +136,9 @@ func (h *httpAPI) GetHourlyCount(
 		})
 		return
 	}
+
+	var rootOnly string
+	filter.ParentId = &rootOnly
 
 	results, errs := h.tes.GetHourlyCount(
 		r.Context(),

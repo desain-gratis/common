@@ -58,12 +58,24 @@ func (t *teStorageChDB) Init(ctx context.Context) error {
 			execution_status         LowCardinality(String),
 			assignment_status        LowCardinality(String),
 			assignment_assigned_node UInt64,
-			data                     String -- JSON type has serde problem in golang (failed to parse format)
+			data                     String, -- JSON type has serde problem in golang (failed to parse format)
+			parent_id                String
 		)
 		ENGINE = MergeTree
 		ORDER BY (namespace, queue_id, scheduled_run_at);
 	`)
-	return err
+	if err != nil {
+		return err
+	}
+
+	// v0.2
+	_, err = t.db.ExecContext(ctx,
+		`ALTER TABLE scheduler.task_execution ADD COLUMN IF NOT EXISTS parent_id String;`)
+	if err != nil {
+		return err
+	}
+
+	return nil
 }
 
 func (t *teStorageChDB) Post(
@@ -103,13 +115,18 @@ func (t *teStorageChDB) Post(
 			execution_status,
 			assignment_status,
 			assignment_assigned_node,
-			data
+			data,
+			parent_id
 		) VALUES (
-			?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+			?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 		)
 	`
 
 	// t0 := time.Now()
+	if te.ParentId == nil {
+		var root string
+		te.ParentId = &root
+	}
 
 	_, err = t.db.ExecContext(
 		ctx,
@@ -125,6 +142,7 @@ func (t *teStorageChDB) Post(
 		string(te.AssignmentStatus),
 		te.AssignmentState.AssignedTo,
 		string(data),
+		string(*te.ParentId),
 	)
 	if err != nil {
 		return nil, err
@@ -225,6 +243,11 @@ func (t *teStorageChDB) GetAllWithFilter(
 			)
 			WHERE 1 = 1
 		`
+
+		if filter.ParentId != nil {
+			query += " AND parent_id = ?"
+			whereArgs = append(whereArgs, *filter.ParentId)
+		}
 
 		if filter.Before != nil {
 			query += " AND scheduled_run_at < ?"
@@ -510,6 +533,11 @@ func (t *teStorageChDB) buildCountByStatusQuery(
 
 	args := []any{userLocation}
 	args = append(args, whereArgs...)
+
+	if filter.ParentId != nil {
+		query += " AND parent_id = ?"
+		args = append(args, *filter.ParentId)
+	}
 
 	if filter.Before != nil {
 		query += " AND scheduled_run_at < ?"

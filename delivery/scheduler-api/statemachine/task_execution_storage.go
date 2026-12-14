@@ -55,6 +55,7 @@ type TaskExecutionFilter struct {
 	AssignmentStatus *entity.AssignmentStatus
 	ExecutionStatus  []entity.ExecutionStatus
 	AssignedNode     []uint64
+	ParentId         *string
 }
 
 type TaskExecutionDailyCount struct {

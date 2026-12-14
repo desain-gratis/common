@@ -24,6 +24,9 @@ const (
 	// Create task execution (for leader & user)
 	Command_CreateTaskExecution Command = "task-execution.create"
 
+	// Retry task execution, user or automated
+	Command_RetryTaskExecution Command = "task-execution.retry"
+
 	// Worker update task execution
 	Command_Worker_UpdateTaskExecution Command = "worker.task-execution.update"
 
@@ -55,6 +58,7 @@ type GenerateRecurringTaskExecution struct {
 // TaskExecution Instance
 type CreateTaskExecution *entity.TaskExecution
 type UpdateTaskExecution *entity.TaskExecution
+type RetryTaskExecution *entity.TaskExecution
 
 type UpdateAvailability *entity.Worker
 type NotifyShutdown *entity.Worker

@@ -1,6 +1,8 @@
 package entity
 
 import (
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/desain-gratis/common/delivery/mycontent-api/mycontent"
@@ -13,7 +15,7 @@ type TaskExecution struct {
 	Ns string `json:"namespace"`
 
 	Id       string  `json:"id"`
-	ParentId *string `json:"parent_id"`
+	ParentId *string `json:"parent_id,omitempty"`
 
 	QueueID string `json:"queue_id"`
 
@@ -41,57 +43,96 @@ type TaskExecution struct {
 
 	RetryPolicy *RetryPolicy `json:"retry_policy"`
 
+	RetryCount int      `json:"retry_count"`
+	ChildIds   []string `json:"child_ids,omitempty"` // doubly-linked for quick look
+
 	PublishedAt time.Time `json:"published_at"`
 	URLx        string    `json:"url"`
 
 	LogURL string `json:"log_url"`
 }
 
+// IsCompleted guarantess ExecutionState / Attempts is not nil
+func (t *TaskExecution) IsCompleted() bool {
+	switch t.Status {
+	case ExecutionStatusCancelled, ExecutionStatusFailed, ExecutionStatusSucceed:
+		return true
+	}
+	return false
+}
+
 type RetryPolicy struct {
+	Disabled bool `json:"disabled"` // the same as setting maximum retry <= 0
+
 	DelayStrategy RetryDelayStrategy `json:"delay_strategy"`
 	MaximumRetry  int                `json:"maximum_retry"`
 
-	// Will disable
-	DisableManualRetry bool `json:"disable_manual_retry"`
-
-	DelayStrategyLinearParam      *DelayStrategyLinearParam      `json:"delay_strategy_linear_param"`
-	DelayStrategyExponentialParam *DelayStrategyExponentialParam `json:"delay_strategy_exponential_param"`
+	DelayStrategyStaticParam *DelayStrategyStaticParam `json:"delay_strategy_static_param"`
+	DelayStrategyLinearParam *DelayStrategyLinearParam `json:"delay_strategy_linear_param"`
 }
 
-type DelayStrategyLinearParam struct {
+var ErrRetryDisabled = errors.New("retry disabled")
+
+func (r *RetryPolicy) NextRetry(retryCount int, now time.Time) (time.Time, error) {
+	if r.Disabled {
+		return now, ErrRetryDisabled // todo special error
+	}
+
+	if retryCount > r.MaximumRetry {
+		return now, fmt.Errorf("retry threshold exceeded")
+	}
+
+	switch r.DelayStrategy {
+	case RetryDelayStrategyStatic:
+		return now.Add(r.DelayStrategyStaticParam.Delay), nil
+	case RetryDelayStrategyLinear:
+		return now.Add(time.Duration(retryCount-1) * r.DelayStrategyStaticParam.Delay), nil // -1 because retry is in base 1
+	}
+
+	// otherwise, immediate retry (todo: consider)
+	return now, nil
+}
+
+type DelayStrategyStaticParam struct {
 	Delay time.Duration `json:"delay"`
 }
 
-type DelayStrategyExponentialParam struct {
+type DelayStrategyLinearParam struct {
 	InitialDelay time.Duration `json:"initial_delay"`
 }
 
 var DefaultRetryPolicy = RetryPolicy{
-	MaximumRetry:       3,
-	DisableManualRetry: false,
-	DelayStrategy:      RetryDelayStrategyLinear,
-	DelayStrategyLinearParam: &DelayStrategyLinearParam{
+	MaximumRetry:  2,
+	DelayStrategy: RetryDelayStrategyStatic,
+	DelayStrategyStaticParam: &DelayStrategyStaticParam{
 		Delay: 30 * time.Second,
 	},
+}
+
+var NoneRetryPolicy = RetryPolicy{
+	MaximumRetry: 0,
+	Disabled:     true,
 }
 
 type RetryDelayStrategy string
 
 const (
-	RetryDelayStrategyLinear      RetryDelayStrategy = "LINEAR"
-	RetryDelayStrategyExponential RetryDelayStrategy = "EXPONENTIAL"
+	RetryDelayStrategyStatic RetryDelayStrategy = "STATIC"
+	RetryDelayStrategyLinear RetryDelayStrategy = "LINEAR"
 )
 
 type ExecutionState struct {
-	ActualRunAt *time.Time `json:"actual_run_at"`
+	ActualRunAt *time.Time `json:"actual_run_at,omitempty"`
 
 	// if task is not completed yet (context cancelled by interrupt or user cancel);
 	// it will be retried.
 	// if task is completed, restart/not depend on user specified result or  error.
-	CompletedAt      *time.Time `json:"completed_at"`
+	CompletedAt      *time.Time `json:"completed_at,omitempty"`
 	Output           any        `json:"output,omitempty"`
 	Error            *string    `json:"error,omitempty"`
 	ErrorIsRetryable bool       `json:"error_is_retryable,omitempty"`
+
+	ChildId *string `json:"child_id,omitempty"`
 }
 
 type TaskExecutionMode string
@@ -129,6 +170,7 @@ const (
 	ExecutionStatusPending     ExecutionStatus = "PENDING"
 	ExecutionStatusInProgress  ExecutionStatus = "IN_PROGRESS"
 	ExecutionStatusTimeout     ExecutionStatus = "TIMEOUT"
+	ExecutionStatusRetrying    ExecutionStatus = "RETRYING"
 	ExecutionStatusInterrupted ExecutionStatus = "INTERRUPTED"
 	ExecutionStatusCancelled   ExecutionStatus = "CANCELLED"
 	ExecutionStatusFailed      ExecutionStatus = "FAILED"
@@ -205,15 +247,17 @@ func (a *TaskExecution) Copy() *TaskExecution {
 	if a.ParentId != nil {
 		*cp.ParentId = *a.ParentId
 	}
+
 	if a.ExecutionState != nil {
-		*cp.ExecutionState = *a.ExecutionState
+		copyExecutionState(a.ExecutionState, cp.ExecutionState)
+	}
 
-		if a.ExecutionState.ActualRunAt != nil {
-			*cp.ExecutionState.ActualRunAt = *a.ExecutionState.ActualRunAt
-		}
-
-		if a.ExecutionState.CompletedAt != nil {
-			*cp.ExecutionState.CompletedAt = *a.ExecutionState.CompletedAt
+	if len(a.Attempts) > 0 {
+		attempts := make([]*ExecutionState, len(a.Attempts))
+		for _, attempt := range a.Attempts {
+			var esCopy ExecutionState
+			copyExecutionState(attempt, &esCopy)
+			attempts = append(attempts, &esCopy)
 		}
 	}
 
@@ -225,9 +269,37 @@ func (a *TaskExecution) Copy() *TaskExecution {
 		*cp.RecurringTaskID = *a.RecurringTaskID
 	}
 
+	if a.AssignmentState != nil {
+		*cp.AssignmentState = *a.AssignmentState
+	}
+
 	if a.CancelReason != nil {
 		*cp.CancelReason = *a.CancelReason
 	}
 
+	if a.RetryPolicy != nil {
+		*cp.RetryPolicy = *a.RetryPolicy
+	}
+
 	return &cp
+}
+
+func copyExecutionState(original *ExecutionState, copy *ExecutionState) {
+	if original.ActualRunAt != nil {
+		*copy.ActualRunAt = *original.ActualRunAt
+	}
+
+	if original.CompletedAt != nil {
+		*copy.CompletedAt = *original.CompletedAt
+	}
+
+	// copy output ..?
+
+	if original.Error != nil {
+		*copy.Error = *original.Error
+	}
+
+	if original.ChildId != nil {
+		*copy.ChildId = *original.ChildId
+	}
 }

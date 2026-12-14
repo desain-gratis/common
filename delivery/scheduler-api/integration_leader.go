@@ -134,7 +134,7 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 			return // defer closes the subscription (outside of Handler, todo: refactor to make it easy to read)
 
 		case t := <-ls.ticker.C:
-			logger(ctx).Debug("leader: periodic poll")
+			logger(ctx).Info("leader: periodic poll")
 			if ctx.Err() != nil {
 				err := ctx.Err()
 				logger(ctx).Error("leader: context finished (in ticker)", slog.Any("err", err))
@@ -247,6 +247,15 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 					logger(ctx).Error("leader: error during periodic check (worker available)", slog.Any("err", err))
 					continue
 				}
+			case statemachine.EventTaskExecutionUpdated:
+				log := logger(ctx).
+					With("task_id", evt.Id).
+					With("ns", evt.Ns).
+					With("queue", evt.QueueID).
+					With("event", "task-execution-updated")
+				ctx := withLog(ctx, log)
+
+				ls.checkRetry(ctx, evt, t)
 			default:
 				// logger(ctx).Info("leader: Unknown job evt")
 			}
@@ -503,4 +512,63 @@ func (ls *leader) assignPendingTask(ctx context.Context, anyHealthyUID uint64, t
 		logger(ctx).Error("leader: failed to (re)assign work", slog.Any("err", err))
 		return
 	}
+}
+
+// checkRetry for root task
+func (ls *leader) checkRetry(ctx context.Context, task *entity.TaskExecution, t time.Time) {
+	if task.Status != entity.ExecutionStatusFailed {
+		return
+	}
+
+	logger(ctx).Warn("leader: failed task detected")
+	// TODO: use shared state machine retry validation ere
+
+	// integration side validation. todo: make shared with the state machine later
+
+	completedAttempts := filterCompletedAttempts(task.Attempts)
+	if len(completedAttempts) == 0 {
+		return
+	}
+
+	retryCount := len(completedAttempts)
+	lastAttempt := completedAttempts[len(completedAttempts)-1]
+	if lastAttempt.Error != nil && !lastAttempt.ErrorIsRetryable {
+		// error is not retryable
+		return
+	}
+
+	if lastAttempt.CompletedAt == nil {
+		return
+	}
+	completedAt := lastAttempt.CompletedAt
+
+	if task.RetryPolicy == nil {
+		task.RetryPolicy = &entity.DefaultRetryPolicy
+	}
+
+	_, err := task.RetryPolicy.NextRetry(retryCount, *completedAt)
+	if err != nil {
+		return
+	}
+	// todo: a bit hacky
+	task.PublishedAt = t.In(task.UserTime.Location())
+
+	logger(ctx).Info("leader: creating retry task")
+	err = ls.client.ProposeAsync(ctx, statemachine.RetryTaskExecution(task))
+	if err != nil {
+		logger(ctx).Error("leader: failed to create retry task", slog.Any("err", err))
+		return
+	}
+
+	logger(ctx).Info("leader: retry task created")
+}
+
+func filterCompletedAttempts(attempts []*entity.ExecutionState) []*entity.ExecutionState {
+	result := make([]*entity.ExecutionState, 0, len(attempts))
+	for _, attempt := range attempts {
+		if attempt.CompletedAt != nil {
+			result = append(result, attempt)
+		}
+	}
+	return result
 }
