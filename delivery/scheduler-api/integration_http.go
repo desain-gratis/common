@@ -284,11 +284,13 @@ func (h *httpAPI) CancelTaskExecution(w http.ResponseWriter, r *http.Request, p 
 	}
 
 	taskExec.Status = entity.ExecutionStatusCancelled
+	taskExec.PublishedAt = time.Now().In(taskExec.UserTime.Location())
+	taskExec.CancelReason = input.CancelReason
 
 	// TODO: take some field from input (eg. cancellation reason, etc..)
 
 	// Update to raft
-	result, err := h.raftClient.Propose(r.Context(), statemachine.UpdateTaskExecution(taskExec))
+	result, err := h.raftClient.Propose(r.Context(), statemachine.CancelTaskExecution(taskExec))
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		fmt.Fprintf(w, "XXX UWADUUH: %v %v", err, taskExec)
@@ -629,6 +631,8 @@ func filterNamespace(reqNs string) func(any) bool {
 			ns = t.Ns
 		case statemachine.EventTaskExecutionUpdated:
 			ns = t.Ns
+		case statemachine.EventTaskExecutionCancelled:
+			ns = t.Ns
 		case statemachine.EventWorkerAvailable:
 			ns = t.Ns
 		case statemachine.EventWorkerShutdown:
@@ -655,6 +659,9 @@ func transformTaskExecutionEvent(msg any) any {
 		te = value
 	case statemachine.EventTaskExecutionUpdated:
 		eventName = "task-execution-updated"
+		te = value
+	case statemachine.EventTaskExecutionCancelled:
+		eventName = "task-execution-updated" // as updated
 		te = value
 	}
 

@@ -27,6 +27,9 @@ const (
 	// Retry task execution, user or automated
 	Command_RetryTaskExecution Command = "task-execution.retry"
 
+	// Cancel task execution by user
+	Command_CancelTaskExecution Command = "task-execution.cancel"
+
 	// Worker update task execution
 	Command_Worker_UpdateTaskExecution Command = "worker.task-execution.update"
 
@@ -58,6 +61,7 @@ type GenerateRecurringTaskExecution struct {
 // TaskExecution Instance
 type CreateTaskExecution *entity.TaskExecution
 type UpdateTaskExecution *entity.TaskExecution
+type CancelTaskExecution *entity.TaskExecution
 type RetryTaskExecution *entity.TaskExecution
 
 type UpdateAvailability *entity.Worker

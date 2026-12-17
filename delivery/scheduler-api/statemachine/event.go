@@ -19,6 +19,7 @@ type EventTaskExecutionCreated *entity.TaskExecution
 type EventTaskExecutionAssignmentUpdated struct{}
 
 type EventTaskExecutionUpdated *entity.TaskExecution
+type EventTaskExecutionCancelled *entity.TaskExecution
 
 type EventWorkCreatedRecurringTask struct {
 	ScheduledRunAt time.Time

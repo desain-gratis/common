@@ -211,6 +211,42 @@ func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 				}
 
 				switch evt := msg.(type) {
+				case statemachine.EventTaskExecutionCancelled:
+
+					// if it's not assigned
+					if evt.AssignmentState == nil {
+						continue
+					}
+
+					// if it's not our task
+					if evt.AssignmentState.AssignedTo != w.id {
+						continue
+					}
+
+					_log := logger(ctx).With("task_id", evt.Id).
+						With("queue", evt.QueueID).
+						With("ns", evt.Ns).
+						With("status", evt.Status).
+						With("event", "task-execution-cancelled")
+
+					if evt.RecurringTaskID != nil {
+						_log = _log.With("recurring_task_id", *evt.RecurringTaskID)
+					}
+
+					if evt.ParentId != nil {
+						_log = _log.With("parent_task_id", *evt.ParentId)
+					}
+
+					ctx := withLog(ctx, _log)
+
+					logger(ctx).Info("worker: received task execution cancelled event")
+
+					cancelled := w.checkCancellation(ctx, evt)
+					if cancelled {
+						logger(ctx).Error("worker: task execution cancelled")
+						continue
+					}
+
 				case statemachine.EventTaskExecutionUpdated:
 
 					// if it's not assigned
@@ -243,12 +279,6 @@ func (w *worker) start(ctx context.Context, client *statemachine.Client) error {
 					ctx := withLog(ctx, _log)
 
 					logger(ctx).Info("worker: received task execution update event")
-
-					cancelled := w.checkCancellation(ctx, evt)
-					if cancelled {
-						logger(ctx).Error("worker: task execution cancelled")
-						continue
-					}
 
 					// TODO: refactor (or mabye with function called check interrupt)
 					// ignore: live update with status interrupted ()

@@ -71,6 +71,8 @@ func (c *Client) propose(ctx context.Context, request any, async bool) (any, err
 		command = Command_CreateTaskExecution
 	case UpdateTaskExecution:
 		command = Command_Worker_UpdateTaskExecution
+	case CancelTaskExecution:
+		command = Command_CancelTaskExecution
 	case RetryTaskExecution:
 		command = Command_RetryTaskExecution
 	case UpdateAvailability:

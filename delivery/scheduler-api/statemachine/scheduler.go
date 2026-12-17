@@ -28,6 +28,7 @@ const maxScheduledInstancePerTask = 100
 
 var (
 	ErrInvalidOperation = errors.New("invalid operation")
+	ErrTaskCancelled    = errors.New("task cancelled")
 )
 
 var _ raft.ApplicationV2 = (*RaftStorage)(nil)
@@ -160,10 +161,20 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 			return nil, err
 		}
 
-		// special handling for sub-task
-		err = m.checkParent(ctx, prev, t, entry)
+		// special handling for task that has parent
+		parentTask, err := m.getParent(ctx, prev, t, entry)
 		if err != nil {
 			return nil, err
+		}
+
+		if parentTask != nil {
+			// todo: evaluate logic & refactor
+			// eg. like cancellation, we can separate specific command
+			// instead of general update
+			err = m.checkRetryingParent(ctx, parentTask, prev, t, entry)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		m.topic.Broadcast(ctx, EventTaskExecutionUpdated(result))
@@ -228,6 +239,59 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 		m.topic.Broadcast(ctx, EventWorkerShutdown(w))
 
 		return "SUCCESS", nil
+	case Command_CancelTaskExecution:
+		data, err := parseAs[CancelTaskExecution](cmd.Value)
+		if err != nil {
+			return nil, err
+		}
+
+		update := (*entity.TaskExecution)(data)
+		existing, err := m.taskExecutionUsecaseV2.GetByID(ctx, update.Ns, update.QueueID, update.Id)
+		if err != nil {
+			return nil, err
+		}
+
+		if existing == nil {
+			return nil, fmt.Errorf("task execution does not exist")
+		}
+
+		switch existing.Status {
+		case entity.ExecutionStatusInProgress, entity.ExecutionStatusPending:
+		// not include RETRYING, you need to cancel the latest update from front end to bottom-up update (one way)
+		// if we want to stop retrying, front end can get the latest task and cancel it
+		// this to make the update one-way, bottom up (simpler)
+		default:
+			return nil, fmt.Errorf("unsupported cancellation state")
+		}
+
+		cancelTask(existing, update.CancelReason)
+
+		// Store the update
+		updatedTask, err := m.taskExecutionUsecaseV2.Post(ctx, existing, metadata{EventID: entry.Index})
+		if err != nil {
+			return nil, err
+		}
+
+		// Check parent and cancel the parent also
+		parentTask, err := m.getParent(ctx, existing, update, entry)
+		if err != nil {
+			return nil, err
+		}
+
+		if parentTask != nil {
+			cancelTask(parentTask, update.CancelReason)
+
+			updatedParentTask, err := m.taskExecutionUsecaseV2.Post(ctx, parentTask, metadata{EventID: entry.Index})
+			if err != nil {
+				return nil, err
+			}
+
+			m.topic.Broadcast(ctx, EventTaskExecutionCancelled(updatedParentTask))
+		}
+
+		m.topic.Broadcast(ctx, EventTaskExecutionCancelled(updatedTask))
+
+		return updatedTask, nil
 	case Command_RetryTaskExecution:
 		// a retry, is turning a completed task that is not yet success (failed / cancelled )
 		// in to a retrying state, while creating a new child task
@@ -324,7 +388,8 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 		// update original task to retrying
 		task.Status = entity.ExecutionStatusRetrying
 		task.RetryCount = retryCount
-		task.ChildIds = append(task.ChildIds, childID)
+		task.ChildIds = append(task.ChildIds, childID) // deprecate this
+		task.RetryIds = task.ChildIds
 		result, err := m.taskExecutionUsecaseV2.Post(ctx, task, metadata{EventID: entry.Index})
 		if err != nil {
 			return nil, err
@@ -340,25 +405,13 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 	}
 }
 
-func (m *RaftStorage) checkParent(ctx context.Context, original, update *entity.TaskExecution, entry raft.EntryV2) error {
+func (m *RaftStorage) getParent(ctx context.Context, original, update *entity.TaskExecution, entry raft.EntryV2) (*entity.TaskExecution, error) {
 	if original.ParentId == nil || *original.ParentId == "" {
 		// it's not a sub-task
-		return nil
+		return nil, nil
 	}
 
-	parentTask, err := m.taskExecutionUsecaseV2.GetByID(ctx, original.Ns, original.QueueID, *original.ParentId)
-	if err != nil {
-		return err
-	}
-
-	err = m.checkRetryingParent(ctx, parentTask, original, update, entry)
-	if err != nil {
-		return err
-	}
-
-	// todo: other parent specific hook
-
-	return nil
+	return m.taskExecutionUsecaseV2.GetByID(ctx, original.Ns, original.QueueID, *original.ParentId)
 }
 
 // sub-task specific for retry logic (todo: consider using different struct than RaftStorage )
@@ -596,4 +649,29 @@ func filterCompletedAttempts(attempts []*entity.ExecutionState) []*entity.Execut
 		}
 	}
 	return result
+}
+
+func cancelTask(task *entity.TaskExecution, reason *string) {
+	switch task.Status {
+	case entity.ExecutionStatusPending, entity.ExecutionStatusInProgress, entity.ExecutionStatusRetrying:
+	default:
+		return
+	}
+
+	// If it's still pending, the execution will be nil; we don't do anything
+	// If it's in progress, the CompletedAt will still be empty
+
+	switch task.Status {
+	case entity.ExecutionStatusInProgress:
+		let := task.LatestExecutionState()
+		if let != nil && let.CompletedAt == nil {
+			let.CompletedAt = &task.PublishedAt
+			err := ErrTaskCancelled.Error()
+			let.Error = &err
+			let.ErrorIsRetryable = false
+			task.CancelReason = reason
+		}
+	}
+
+	task.Status = entity.ExecutionStatusCancelled
 }

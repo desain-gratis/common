@@ -43,8 +43,11 @@ type TaskExecution struct {
 
 	RetryPolicy *RetryPolicy `json:"retry_policy"`
 
+	// Deperecated: use RetryIds
+	ChildIds []string `json:"child_ids,omitempty"` // doubly-linked for quick look
+
+	RetryIds   []string `json:"retry_ids,omitempty"` //
 	RetryCount int      `json:"retry_count"`
-	ChildIds   []string `json:"child_ids,omitempty"` // doubly-linked for quick look
 
 	PublishedAt time.Time `json:"published_at"`
 	URLx        string    `json:"url"`
@@ -59,6 +62,15 @@ func (t *TaskExecution) IsCompleted() bool {
 		return true
 	}
 	return false
+}
+
+// ExecutionState
+func (t *TaskExecution) LatestExecutionState() *ExecutionState {
+	if len(t.Attempts) == 0 {
+		return nil
+	}
+
+	return t.Attempts[len(t.Attempts)-1]
 }
 
 type RetryPolicy struct {
