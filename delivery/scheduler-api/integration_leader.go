@@ -255,7 +255,7 @@ func (ls *leader) Handler(ctx context.Context, term, leaderID uint64, t time.Tim
 					With("event", "task-execution-updated")
 				ctx := withLog(ctx, log)
 
-				ls.checkRetry(ctx, evt, t)
+				ls.checkCompletion(ctx, evt, t)
 			default:
 				// logger(ctx).Info("leader: Unknown job evt")
 			}
@@ -514,8 +514,18 @@ func (ls *leader) assignPendingTask(ctx context.Context, anyHealthyUID uint64, t
 	}
 }
 
-// checkRetry for root task
-func (ls *leader) checkRetry(ctx context.Context, task *entity.TaskExecution, t time.Time) {
+// checkCompletion we can put all completion logic check here
+func (ls *leader) checkCompletion(ctx context.Context, task *entity.TaskExecution, t time.Time) {
+	if !task.IsCompleted() {
+		// not yet completed
+		return
+	}
+
+	ls.checkAutomatedRetry(ctx, task, t)
+}
+
+// checkAutomatedRetry for root task
+func (ls *leader) checkAutomatedRetry(ctx context.Context, task *entity.TaskExecution, t time.Time) {
 	if task.Status != entity.ExecutionStatusFailed {
 		return
 	}
@@ -540,6 +550,7 @@ func (ls *leader) checkRetry(ctx context.Context, task *entity.TaskExecution, t 
 	if lastAttempt.CompletedAt == nil {
 		return
 	}
+
 	completedAt := lastAttempt.CompletedAt
 
 	if task.RetryPolicy == nil {
@@ -550,6 +561,7 @@ func (ls *leader) checkRetry(ctx context.Context, task *entity.TaskExecution, t 
 	if err != nil {
 		return
 	}
+
 	// todo: a bit hacky
 	task.PublishedAt = t.In(task.UserTime.Location())
 
