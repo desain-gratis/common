@@ -62,7 +62,18 @@ type GenerateRecurringTaskExecution struct {
 type CreateTaskExecution *entity.TaskExecution
 type UpdateTaskExecution *entity.TaskExecution
 type CancelTaskExecution *entity.TaskExecution
-type RetryTaskExecution *entity.TaskExecution
+type RetryTaskExecution struct {
+	*entity.TaskExecution
+	RetryType   RetryType
+	RequestTime time.Time
+}
+
+type RetryType string
+
+const (
+	RetryTypeAuto   RetryType = "AUTO"
+	RetryTypeManual RetryType = "MANUAL"
+)
 
 type UpdateAvailability *entity.Worker
 type NotifyShutdown *entity.Worker

@@ -41,7 +41,8 @@ type TaskExecution struct {
 
 	CancelReason *string `json:"cancel_reason,omitempty"`
 
-	RetryPolicy *RetryPolicy `json:"retry_policy"`
+	AutoRetryPolicy   *AutoRetryPolicy   `json:"auto_retry_policy,omitempty"`
+	ManualRetryPolicy *ManualRetryPolicy `json:"manual_retry_policy,omitempty"`
 
 	// Deperecated: use RetryIds
 	ChildIds []string `json:"child_ids,omitempty"` // doubly-linked for quick look
@@ -73,9 +74,7 @@ func (t *TaskExecution) LatestExecutionState() *ExecutionState {
 	return t.Attempts[len(t.Attempts)-1]
 }
 
-type RetryPolicy struct {
-	Disabled bool `json:"disabled"` // the same as setting maximum retry <= 0
-
+type AutoRetryPolicy struct {
 	DelayStrategy RetryDelayStrategy `json:"delay_strategy"`
 	MaximumRetry  int                `json:"maximum_retry"`
 
@@ -83,13 +82,13 @@ type RetryPolicy struct {
 	DelayStrategyLinearParam *DelayStrategyLinearParam `json:"delay_strategy_linear_param"`
 }
 
+type ManualRetryPolicy struct {
+	Disabled bool `json:"disabled"`
+}
+
 var ErrRetryDisabled = errors.New("retry disabled")
 
-func (r *RetryPolicy) NextRetry(retryCount int, now time.Time) (time.Time, error) {
-	if r.Disabled {
-		return now, ErrRetryDisabled // todo special error
-	}
-
+func (r *AutoRetryPolicy) NextRetry(retryCount int, now time.Time) (time.Time, error) {
 	if retryCount > r.MaximumRetry {
 		return now, fmt.Errorf("retry threshold exceeded")
 	}
@@ -113,7 +112,7 @@ type DelayStrategyLinearParam struct {
 	InitialDelay time.Duration `json:"initial_delay"`
 }
 
-var DefaultRetryPolicy = RetryPolicy{
+var DefaultAutoRetryPolicy = AutoRetryPolicy{
 	MaximumRetry:  2,
 	DelayStrategy: RetryDelayStrategyStatic,
 	DelayStrategyStaticParam: &DelayStrategyStaticParam{
@@ -121,9 +120,12 @@ var DefaultRetryPolicy = RetryPolicy{
 	},
 }
 
-var NoneRetryPolicy = RetryPolicy{
+var NoneAutoRetryPolicy = AutoRetryPolicy{
 	MaximumRetry: 0,
-	Disabled:     true,
+}
+
+var NoneManualRetryPolicy = ManualRetryPolicy{
+	Disabled: true,
 }
 
 type RetryDelayStrategy string
@@ -287,8 +289,12 @@ func (a *TaskExecution) Copy() *TaskExecution {
 		*cp.CancelReason = *a.CancelReason
 	}
 
-	if a.RetryPolicy != nil {
-		*cp.RetryPolicy = *a.RetryPolicy
+	if a.AutoRetryPolicy != nil {
+		*cp.AutoRetryPolicy = *a.AutoRetryPolicy
+	}
+
+	if a.ManualRetryPolicy != nil {
+		*cp.ManualRetryPolicy = *a.ManualRetryPolicy
 	}
 
 	return &cp

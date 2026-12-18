@@ -306,7 +306,8 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 			return nil, err
 		}
 
-		t := (*entity.TaskExecution)(data)
+		t := (*entity.TaskExecution)(data.TaskExecution)
+		retryType := data.RetryType
 
 		publishedAt := t.PublishedAt // modified during input;
 		// maybe we can update the RetryTaskExecution message to cantain other field (instead of pure task)
@@ -319,7 +320,7 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 			return nil, fmt.Errorf("task execution does not exist")
 		}
 
-		// todo: move to a function / shared validation
+		// todo: move to a function / shared validation with integration
 
 		if !task.IsCompleted() {
 			return nil, fmt.Errorf("task is not yet completed")
@@ -345,35 +346,54 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 			return nil, fmt.Errorf("no completed time: should be fatal!")
 		}
 
-		if task.RetryPolicy == nil {
-			task.RetryPolicy = &entity.DefaultRetryPolicy
+		// set default
+		if task.AutoRetryPolicy == nil {
+			task.AutoRetryPolicy = &entity.DefaultAutoRetryPolicy
+		}
+		if task.ManualRetryPolicy == nil {
+			task.ManualRetryPolicy = &entity.ManualRetryPolicy{Disabled: false}
 		}
 
-		nextRetry, err := task.RetryPolicy.NextRetry(retryCount, *completedAt)
-		if err != nil {
-			return nil, fmt.Errorf("err retry: %w", err)
+		var nextRetry time.Time
+		var execMode entity.TaskExecutionMode
+
+		switch retryType {
+		case RetryTypeAuto:
+			nextRetry, err = task.AutoRetryPolicy.NextRetry(retryCount, *completedAt)
+			if err != nil {
+				return nil, fmt.Errorf("err retry: %w", err)
+			}
+			execMode = entity.TaskExecutionModeImmediate
+		case RetryTypeManual:
+			nextRetry = data.RequestTime
+			execMode = entity.TaskExecutionModeImmediate
+		default:
+			return nil, errors.New("invalid retry time")
 		}
 
 		// == create sub-task
 
 		// Todo: maybye use new function to create blank task based on an existing task
+		// or create base Retry task based on original task and additional input
+		// streamline with task creation for recurring task
 		childID := fmt.Sprintf("%v/%d", task.Id, retryCount) // deterministic ID
 		retryTask := &entity.TaskExecution{
-			ParentId:         &task.Id, // important one
-			Ns:               task.Ns,
-			Id:               childID,
-			QueueID:          task.QueueID,
-			ScheduledRunAt:   nextRetry,
-			Status:           entity.ExecutionStatusPending,
-			PublishedAt:      publishedAt,
-			Input:            task.Input,
-			UserTime:         task.UserTime,
-			ExecutionMode:    entity.TaskExecutionModeScheduled,
-			AssignmentStatus: entity.AssignmentStatusPending, // can be the same as task, but let's follow the recurring task creation pattern
-			ExecutionState:   nil,
-			Attempts:         nil,
-			RetryPolicy:      &entity.NoneRetryPolicy, // retry task should not be retried
-			RecurringTaskID:  &task.Id,
+			ParentId:          &task.Id, // important one
+			Ns:                task.Ns,
+			Id:                childID,
+			QueueID:           task.QueueID,
+			ScheduledRunAt:    nextRetry,
+			Status:            entity.ExecutionStatusPending,
+			PublishedAt:       publishedAt,
+			Input:             task.Input,
+			UserTime:          task.UserTime,
+			ExecutionMode:     execMode,
+			AssignmentStatus:  entity.AssignmentStatusPending, // can be the same as task, but let's follow the recurring task creation pattern
+			ExecutionState:    nil,
+			Attempts:          nil,
+			ManualRetryPolicy: &entity.NoneManualRetryPolicy, // retry task should not be retried manually
+			AutoRetryPolicy:   &entity.NoneAutoRetryPolicy,   // retry task should not be retried automatically
+			RecurringTaskID:   &task.Id,
 		}
 		retryTaskResult, err := m.taskExecutionUsecaseV2.Post(ctx, retryTask, metadata{EventID: entry.Index})
 		if err != nil {
@@ -382,7 +402,8 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 
 		// == end create sub-task
 
-		// update original task to retrying
+		// update original task to Retrying
+		// Retrying task is when the task status depend on the retry tasks
 		task.Status = entity.ExecutionStatusRetrying
 		task.RetryCount = retryCount
 		task.ChildIds = append(task.ChildIds, childID) // deprecate this
@@ -429,11 +450,6 @@ func (m *RaftStorage) checkRetryingParent(ctx context.Context, parent, original,
 		return nil
 	}
 
-	if update.Status == entity.ExecutionStatusCancelled {
-		// special case for cancellation, we wont do anything to the parent
-		return nil
-	}
-
 	completedAttempts := filterCompletedAttempts(update.Attempts)
 	latestAttempt := completedAttempts[len(completedAttempts)-1]
 
@@ -443,6 +459,7 @@ func (m *RaftStorage) checkRetryingParent(ctx context.Context, parent, original,
 	// update parent with the child completed status (either failure / success)
 	parent.Attempts = append(parent.Attempts, latestAttempt) // put it in the parent
 	parent.Status = update.Status
+	parent.ExecutionState = latestAttempt
 
 	// update parent task status
 	parentResult, err := m.taskExecutionUsecaseV2.Post(ctx, parent, metadata{EventID: entry.Index})
@@ -478,18 +495,18 @@ func ValidateUpdate(before, after *entity.TaskExecution) error {
 		switch after.Status {
 		case entity.ExecutionStatusPending, // pending
 			entity.ExecutionStatusInProgress,
-			entity.ExecutionStatusCancelled,
 			entity.ExecutionStatusMissed:
+			// since cancel has it's own path,  we excluded from here
 			return nil
 		}
 	case entity.ExecutionStatusInProgress:
 		switch after.Status {
-		case entity.ExecutionStatusCancelled,
-			entity.ExecutionStatusInterrupted,
+		case entity.ExecutionStatusInterrupted,
 			entity.ExecutionStatusInProgress, // there will be additional in-progress validation (can only done by same worker, etc.)
 			entity.ExecutionStatusTimeout,
 			entity.ExecutionStatusFailed,
 			entity.ExecutionStatusSucceed:
+			// since cancel has it's own path,  we excluded from here
 			return nil
 		}
 	case entity.ExecutionStatusMissed:

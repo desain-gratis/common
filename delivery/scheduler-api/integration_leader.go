@@ -556,20 +556,25 @@ func (ls *leader) checkAutomatedRetry(ctx context.Context, task *entity.TaskExec
 
 	completedAt := lastAttempt.CompletedAt
 
-	if task.RetryPolicy == nil {
-		task.RetryPolicy = &entity.DefaultRetryPolicy
+	if task.AutoRetryPolicy == nil {
+		task.AutoRetryPolicy = &entity.DefaultAutoRetryPolicy
 	}
 
-	_, err := task.RetryPolicy.NextRetry(retryCount, *completedAt)
+	_, err := task.AutoRetryPolicy.NextRetry(retryCount, *completedAt)
 	if err != nil {
 		return
 	}
 
 	// todo: a bit hacky
+	// now there is "RequestTime field", prefer to use it
 	task.PublishedAt = t.In(task.UserTime.Location())
 
 	logger(ctx).Info("leader: requesting task retry")
-	err = ls.client.ProposeAsync(ctx, statemachine.RetryTaskExecution(task))
+	err = ls.client.ProposeAsync(ctx, statemachine.RetryTaskExecution{
+		TaskExecution: task,
+		RetryType:     statemachine.RetryTypeAuto,
+		RequestTime:   task.PublishedAt,
+	})
 	if err != nil {
 		logger(ctx).Error("leader: failed to create retry task", slog.Any("err", err))
 		return

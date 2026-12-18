@@ -246,6 +246,72 @@ func (h *httpAPI) CancelRecurringTask(w http.ResponseWriter, r *http.Request, p 
 
 }
 
+func (h *httpAPI) RetryTaskExecution(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
+	payload, err := io.ReadAll(r.Body)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprintf(w, "WADUUH: %v", err)
+		return
+	}
+
+	var input entity.TaskExecution
+	err = json.Unmarshal(payload, &input)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprintf(w, "WADUUH: %v", err)
+		return
+	}
+
+	task, err := h.tes.GetByID(r.Context(), input.Ns, input.QueueID, input.Id)
+	if err != nil {
+		if errors.Is(err, mycontent.ErrNotFound) {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprintf(w, "WADUUH: %v", err)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprintf(w, "WADUUH: %v", err)
+		return
+	}
+
+	// client validation (raft will validate as well, this just to make it quicker)
+	if !task.IsCompleted() {
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprintf(w, "task is not yet completed")
+		return
+	}
+
+	if task.Status == entity.ExecutionStatusSucceed {
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprintf(w, "task already completed")
+		return
+	}
+
+	// Perform manual task execution
+
+	// Update to raft
+	result, err := h.raftClient.Propose(r.Context(), statemachine.RetryTaskExecution{
+		TaskExecution: task,
+		RetryType:     statemachine.RetryTypeManual,
+		RequestTime:   time.Now(),
+	})
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprintf(w, "XXX UWADUUH: %v %v", err, task)
+		return
+	}
+
+	resp, err := json.Marshal(result)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprintf(w, "XXX UWADUUH: %v %v", err, result)
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprint(w, string(resp))
+}
+
 func (h *httpAPI) CancelTaskExecution(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
 	payload, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -275,13 +341,6 @@ func (h *httpAPI) CancelTaskExecution(w http.ResponseWriter, r *http.Request, p 
 	}
 
 	// client validation (raft will validate as well, this just to make it quicker)
-
-	err = statemachine.ValidateUpdate(taskExec, &input)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprintf(w, "WADUUH: %v", err)
-		return
-	}
 
 	taskExec.Status = entity.ExecutionStatusCancelled
 	taskExec.PublishedAt = time.Now().In(taskExec.UserTime.Location())
