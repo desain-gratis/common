@@ -117,7 +117,7 @@ var DefaultRetryPolicy = RetryPolicy{
 	MaximumRetry:  2,
 	DelayStrategy: RetryDelayStrategyStatic,
 	DelayStrategyStaticParam: &DelayStrategyStaticParam{
-		Delay: 30 * time.Second,
+		Delay: 20 * time.Second,
 	},
 }
 

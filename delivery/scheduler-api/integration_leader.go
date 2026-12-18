@@ -357,6 +357,8 @@ func (ls *leader) periodicCheck(ctx context.Context, t0 time.Time) error {
 		return err
 	}
 
+	// TODO: check for (missed) retry
+
 	return nil
 }
 
@@ -516,25 +518,26 @@ func (ls *leader) assignPendingTask(ctx context.Context, anyHealthyUID uint64, t
 
 // checkCompletion we can put all completion logic check here
 func (ls *leader) checkCompletion(ctx context.Context, task *entity.TaskExecution, t time.Time) {
+	ls.checkAutomatedRetry(ctx, task, t)
+	// maybe other checks at completion
+}
+
+// checkAutomatedRetry for root task
+// automated retry is only for failed task with retriable error
+func (ls *leader) checkAutomatedRetry(ctx context.Context, task *entity.TaskExecution, t time.Time) {
 	if !task.IsCompleted() {
 		// not yet completed
 		return
 	}
 
-	ls.checkAutomatedRetry(ctx, task, t)
-}
-
-// checkAutomatedRetry for root task
-func (ls *leader) checkAutomatedRetry(ctx context.Context, task *entity.TaskExecution, t time.Time) {
 	if task.Status != entity.ExecutionStatusFailed {
 		return
 	}
 
-	logger(ctx).Warn("leader: failed task detected")
+	logger(ctx).Info("leader: failed task detected")
 	// TODO: use shared state machine retry validation ere
 
 	// integration side validation. todo: make shared with the state machine later
-
 	completedAttempts := filterCompletedAttempts(task.Attempts)
 	if len(completedAttempts) == 0 {
 		return
@@ -565,14 +568,12 @@ func (ls *leader) checkAutomatedRetry(ctx context.Context, task *entity.TaskExec
 	// todo: a bit hacky
 	task.PublishedAt = t.In(task.UserTime.Location())
 
-	logger(ctx).Info("leader: creating retry task")
+	logger(ctx).Info("leader: requesting task retry")
 	err = ls.client.ProposeAsync(ctx, statemachine.RetryTaskExecution(task))
 	if err != nil {
 		logger(ctx).Error("leader: failed to create retry task", slog.Any("err", err))
 		return
 	}
-
-	logger(ctx).Info("leader: retry task created")
 }
 
 func filterCompletedAttempts(attempts []*entity.ExecutionState) []*entity.ExecutionState {

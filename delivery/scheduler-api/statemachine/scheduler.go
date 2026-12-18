@@ -52,7 +52,11 @@ type CommandWrapper struct {
 
 type ApplyResult func() (any, error)
 
-var ErrRetryable = errors.New("retryable")
+var (
+	ErrRetryable             = errors.New("retryable")
+	ErrTaskNotFound          = errors.New("task not found")
+	ErrTaskAlreadySuccessful = errors.New("task already successful")
+)
 
 func NewRaftApp(
 	namespace string,
@@ -318,25 +322,18 @@ func (m *RaftStorage) OnUpdateV2(ctx context.Context, entry raft.EntryV2) (any, 
 		// todo: move to a function / shared validation
 
 		if !task.IsCompleted() {
-			return nil, fmt.Errorf("task is not completed")
+			return nil, fmt.Errorf("task is not yet completed")
 		}
 
 		if task.Status == entity.ExecutionStatusSucceed {
 			// todo: return special error
 			// since it should not retry succeessful task
-			return nil, fmt.Errorf("already succeed")
+			return nil, ErrTaskAlreadySuccessful
 		}
 
+		// completed task will always have completed attempts
 		completedAttempts := filterCompletedAttempts(task.Attempts)
 		latestAttempt := completedAttempts[len(completedAttempts)-1]
-
-		// for ExecutionStatusFailed will have error in the latest attempt
-		// for ExecutionStatusCancelled will not have an error
-		if latestAttempt.Error != nil {
-			if !latestAttempt.ErrorIsRetryable {
-				return nil, fmt.Errorf("error is not retryable: %v", *latestAttempt.Error)
-			}
-		}
 
 		retryCount := task.RetryCount + 1
 		completedAt := latestAttempt.CompletedAt
