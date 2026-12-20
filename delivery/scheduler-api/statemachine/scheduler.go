@@ -667,7 +667,7 @@ func filterCompletedAttempts(attempts []*entity.ExecutionState) []*entity.Execut
 
 func cancelTask(task *entity.TaskExecution, reason *string) {
 	switch task.Status {
-	case entity.ExecutionStatusPending, entity.ExecutionStatusInProgress, entity.ExecutionStatusRetrying:
+	case entity.ExecutionStatusPending, entity.ExecutionStatusInProgress:
 	default:
 		return
 	}
@@ -675,16 +675,13 @@ func cancelTask(task *entity.TaskExecution, reason *string) {
 	// If it's still pending, the execution will be nil; we don't do anything
 	// If it's in progress, the CompletedAt will still be empty
 
-	switch task.Status {
-	case entity.ExecutionStatusInProgress:
-		let := task.LatestExecutionState()
-		if let != nil && let.CompletedAt == nil {
-			let.CompletedAt = &task.PublishedAt
-			err := ErrTaskCancelled.Error()
-			let.Error = &err
-			let.ErrorIsRetryable = false
-			task.CancelReason = reason
-		}
+	let := task.LatestExecutionState()
+	if let != nil && let.CompletedAt == nil {
+		let.CompletedAt = &task.PublishedAt
+		err := ErrTaskCancelled.Error()
+		let.Error = &err
+		let.ErrorIsRetryable = false
+		task.CancelReason = reason
 	}
 
 	task.Status = entity.ExecutionStatusCancelled
