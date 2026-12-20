@@ -588,7 +588,7 @@ func (w *worker) executeImmediately(ctx context.Context, q chan *TaskExecutionRu
 			),
 		)
 	default:
-		logger(ctx).Warn("worker: failed to queue for immediate execution (scheduled missed/interrupted task)")
+		// logger(ctx).Warn("worker: failed to queue for immediate execution (scheduled missed/interrupted task)")
 	}
 }
 
