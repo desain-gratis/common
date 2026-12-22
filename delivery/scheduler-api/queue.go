@@ -36,7 +36,15 @@ type queueState struct {
 	ngoroutine int
 	id         string
 	log        *slog.Logger
+	qeueueType queueType
 }
+
+type queueType string
+
+const (
+	queueTypeBounded   queueType = "bounded"
+	queueTypeUnbounded queueType = "unbounded"
+)
 
 func (q *queueManager) GetAll() map[string]*entity.Queue {
 	queueCp := make(map[string]*entity.Queue)
@@ -107,9 +115,66 @@ func (q *queueManager) AddFunction(ctx context.Context, id string, ngoroutine in
 			queue:      queue,
 			logBuf:     logBuf,
 			fn:         fn,
+			qeueueType: queueTypeBounded,
 			ngoroutine: ngoroutine,
 			id:         id,
 			log:        lok,
+		}
+	}()
+
+	return q
+}
+
+func (q *queueManager) AddUnboundedFunction(ctx context.Context, id string, fn Executor) *queueManager {
+	queue := make(chan *TaskExecutionRuntime)
+
+	logBuf, err := ringbuf.New(10 * 1024 * 1024) // 1MB ring buffer for logs
+	if err != nil {
+		// TODO
+		return nil
+	}
+
+	reada := logBuf.BlockingReader()
+	llogger := &lumberjack.Logger{
+		Filename: q.logDir + "/" + id + "/log.log", // todo: proper path handling
+	}
+
+	lok := slog.New(slog.NewJSONHandler(logBuf, nil))
+
+	if q.logProducer != nil {
+		// so user can inject with various attribute
+		q.logProducer(lok)
+	}
+
+	// File writer of the ring buffer
+	go func() {
+		defer reada.Close()
+		defer llogger.Close()
+
+		for {
+			// TODO: not use Copy / split to check context done
+			_, err := io.Copy(llogger, reada)
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				return
+			}
+		}
+	}()
+
+	// Register by ID
+	func() {
+		q.queueByIDLock.Lock()
+		defer q.queueByIDLock.Unlock()
+		q.queueByID[id] = &queueState{
+			queue:      queue,
+			logBuf:     logBuf,
+			fn:         fn,
+			qeueueType: queueTypeUnbounded,
+			// ngoroutine: ngoroutine,
+			id:  id,
+			log: lok,
 		}
 	}()
 
@@ -128,6 +193,24 @@ func (q *queueManager) start(ctx context.Context, client *statemachine.Client) e
 		for _, queue := range q.queueByID {
 
 			fnWithHarness := taskFunctionHarness(ctx, queue.fn, queue.log, client)
+			if queue.qeueueType == queueTypeUnbounded {
+				q.wg.Go(func() {
+					for task := range queue.queue {
+						if ctx.Err() != nil {
+							break
+						}
+
+						go func() {
+							fnWithHarness(task)
+							task.Cancel(nil)
+						}()
+					}
+				})
+
+				continue
+			}
+
+			// bounded
 			for range queue.ngoroutine {
 				q.wg.Go(func() {
 
