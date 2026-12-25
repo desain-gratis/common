@@ -3,6 +3,7 @@ package runneretcd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -114,7 +115,7 @@ func (rc *RaftWrapper) Start(leaderListener dgraft.LeaderListener) error {
 		ServerStats: stats.NewServerStats("", ""),
 		LeaderStats: stats.NewLeaderStats(zap.NewExample(), strconv.FormatUint(rc.id, 10)),
 		ErrorC:      make(chan error),
-		// Snapshotter: snapshotter, // not included in raft example, but we use it since we will send snapshot separately later
+		Snapshotter: rc.snapshotter, // not included in raft example, but we use it since we will send snapshot separately later
 	}
 
 	rc.node = raftNode
@@ -148,9 +149,35 @@ func (rc *RaftWrapper) Start(leaderListener dgraft.LeaderListener) error {
 		for commit := range rc.commitC {
 
 			if commit == nil {
+				// TODO:
+				// cancel all existing
 				func() {
 					// TODO: load snapshot from DISK
 					// Pass it to our raft App
+
+					// rc.snapshotter.
+					latestSnapshotRef, err := rc.snapshotter.Load()
+					if errors.Is(err, snap.ErrNoSnapshot) {
+						return
+					}
+					if err != nil {
+						return
+					}
+
+					snapshotIdx := latestSnapshotRef.GetMetadata().GetIndex()
+					latestSnapshotDataPath, err := rc.snapshotter.DBFilePath(snapshotIdx)
+					if err != nil {
+						// todo: proper err handling... fatal?
+						return
+					}
+
+					// for app that respect this interface, it should load the snapshot told by the app
+					snapshotApp, ok := rc.app.(dgraft.ApplicationV2Snap)
+					if !ok {
+						return
+					}
+
+					snapshotApp.LoadSnapshotData(latestSnapshotDataPath)
 				}()
 				continue
 			}
@@ -259,6 +286,8 @@ func loadRaft(snapdir, waldir string, id int, peers []string, bindAddr string, j
 		)
 
 		// IMPORTANT TODO: READ FROM THE ACTUAL DB SNAPSHOT
+		// Update: maybe not so important, because we always use incremental snapshot at Init..
+		// But we do need to respect when got a snapshot from Ready loop.
 
 		// _snapshot, err := snapshotter.LoadNewestAvailable(walSnaps) // THIS KV SNAPSHOT DATA is obtaine inside latest walsnap.
 		// if err != nil && !errors.Is(err, snap.ErrNoSnapshot) {
@@ -350,6 +379,7 @@ func loadRaft(snapdir, waldir string, id int, peers []string, bindAddr string, j
 		leaderC:          make(chan *leaderChange),
 		errorC:           make(chan error),
 		snapshotterReady: make(chan *snap.Snapshotter, 1),
+		snapRequestedC:   make(chan *raftpb.Message, 16),
 
 		getSnapshotData: func() ([]byte, error) {
 			return []byte("this is a snapshot"), nil

@@ -69,6 +69,14 @@ type ApplicationV2WithSnapshot interface {
 	WriteSnapshot(writer io.Writer) (int, error)
 }
 
+type ApplicationV2Snap interface {
+	// capture the state, and save it in a file
+	SnapshotData() string
+
+	// load snapshot
+	LoadSnapshotData(dataPath string)
+}
+
 type LeaderListener func(ctx context.Context, term uint64, leaderID uint64) error
 
 // Application represents a dragonboat state machine application

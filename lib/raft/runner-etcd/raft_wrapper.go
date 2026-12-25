@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/rand"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"time"
 
@@ -30,9 +32,9 @@ import (
 // TODO: IMPLEMENT RAFT STORAGE PROPERLY FOR BADGER, THIS IS JUST A QUICK HACK
 // We can  start by "extending" the *raft.MemoryStorage
 // Meanwhile, for POC we use this hack.
-var defaultSnapshotCount uint64 = 10000
+var defaultSnapshotCount uint64 = 30
 
-var snapshotCatchUpEntriesN uint64 = 10000
+var snapshotCatchUpEntriesN uint64 = 50
 
 // TODO: naming;  it can Run(), it can Propose(), what it is?
 // Raft? RaftW? Wrapper? Manager? Runner
@@ -64,6 +66,8 @@ type RaftWrapper struct {
 	leaderC     chan *leaderChange
 	errorC      chan<- error  // errors from raft session
 	stopc       chan struct{} // signals proposal channel closed
+
+	snapRequestedC chan *raftpb.Message
 
 	snapshotter      *snap.Snapshotter
 	snapshotterReady chan *snap.Snapshotter // signals when snapshotter is ready
@@ -343,6 +347,7 @@ func (rc *RaftWrapper) serveRaft(ctx context.Context) {
 
 				// see inside this method
 				rc.maybeTriggerSnapshot(applyDoneC)
+				rc.maybeSendSnapshot(applyDoneC)
 
 				applyTime := time.Since(t1)
 
@@ -550,7 +555,13 @@ func (rc *RaftWrapper) updateMsgSnap(ms []*raftpb.Message) []*raftpb.Message {
 	var messages []*raftpb.Message
 	for i := 0; i < len(ms); i++ {
 		if ms[i].GetType() == raftpb.MsgSnap {
+			rc.Logger.Info("A SNAP MESSAG IZ COMING")
 			ms[i].Snapshot.Metadata.ConfState = rc.confState
+			select {
+			case rc.snapRequestedC <- ms[i]:
+				rc.Logger.Info("ZNAPSHOT MASHUUP")
+			default:
+			}
 		}
 		messages = append(messages, ms[i])
 	}
@@ -751,6 +762,120 @@ func (rc *RaftWrapper) stopHTTP(ctx context.Context) error {
 	rc.Logger.Info("RW stopHTTP: succcessfuly shut down raft's http server")
 
 	return nil
+}
+
+// similar to maybeTriggerSnapshot, with exception this sends the actual database data to peer; not only the metadata
+func (rc *RaftWrapper) maybeSendSnapshot(applyDoneC <-chan struct{}) {
+	var msg *raftpb.Message
+
+	select {
+	case snapMsg := <-rc.snapRequestedC:
+		msg = snapMsg
+		rc.Logger.Info("RW maybeSendSnapshot: LETS GOOOW")
+
+	case <-rc.stopc:
+		rc.Logger.Info("RW maybeSendSnapshot: loh koq stopc")
+		return
+	default:
+		return
+	}
+
+	if msg == nil {
+		rc.Logger.Info("RW maybeSendSnapshot: NIL mSG")
+		return
+	}
+
+	snapApp, ok := rc.app.(dgraft.ApplicationV2Snap)
+	if !ok {
+		rc.Logger.Info("RW maybeSendSnapshot: not a snap")
+		return
+	}
+	rc.Logger.Info("RW maybeSendSnapshot: is a snap")
+
+	// wait until all committed entries are applied (or server is closed)
+	if applyDoneC != nil {
+		select {
+		case <-applyDoneC:
+			rc.Logger.Info("RW maybeSendSnapshot: apply iz done")
+		case <-rc.stopc:
+			rc.Logger.Info("RW maybeSendSnapshot: loh koq stopc")
+			return
+		}
+	}
+
+	rc.Logger.Info("RW maybeSendSnapshot: TRIGGERED")
+
+	// let the app write synchronously, and get the filepath
+	// todo: can caches the response inside, because it can becalled multiple time by raft :thinking
+	snapshotPath := snapApp.SnapshotData()
+
+	rc.Logger.Info("RW maybeSendSnapshot: finished snapshot path")
+
+	rcl, size, err := openFile(snapshotPath)
+	if err != nil {
+		rc.Logger.Error("RW maybeSendSnapshot: failed to open file", zap.Any("err", err))
+		return
+	}
+
+	rc.Logger.Info("RW maybeSendSnapshot: finished open snapshot by path")
+
+	appliedIndex := rc.appliedIndex
+	term, err := rc.raftStorage.Term(appliedIndex)
+	if err != nil {
+		rc.Logger.Error("RW maybeSendSnapshot: invalid term", zap.Any("err", err))
+		return
+	}
+
+	snapshotMeta := &raftpb.Snapshot{
+		Metadata: &raftpb.SnapshotMetadata{
+			Index: &appliedIndex,
+			Term:  &term,
+			// Defensive copy as sending snapshot is async
+			ConfState: proto.Clone(rc.confState).(*raftpb.ConfState),
+		},
+		Data: []byte{'m', 'a', 'n', 't', 'a', 'p'},
+	}
+	msg.Snapshot = snapshotMeta
+
+	snapMsg := snap.NewMessage(msg, rcl, size)
+
+	go func() {
+		select {
+		case ok := <-snapMsg.CloseNotify():
+			// followed etcd code
+			if ok {
+				select {
+				case <-time.After(30 * time.Second): // releaseDelayAfterSnapshot in etcd code
+				case <-rc.stopc:
+				}
+			}
+
+			rc.Logger.Info("RW maybeSendSnapshot: send merged snapshot")
+		case <-rc.stopc:
+			return
+		}
+	}()
+
+	rc.Logger.Info("RW maybeSendSnapshot: sending snapshot")
+
+	rc.transport.SendSnapshot(snapMsg)
+
+	rc.Logger.Info("RW maybeSendSnapshot: FINISHED")
+}
+
+func openFile(path string) (io.ReadCloser, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, 0, err
+	}
+
+	return f, info.Size(), nil
 }
 
 func (rc *RaftWrapper) writeError(err error) {
